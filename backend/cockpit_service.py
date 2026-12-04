@@ -34,7 +34,7 @@ KEY_FILENAME = "secure-account-storage.key"
 _AGY_EMAIL_RE = re.compile(r"Account:\s*([^\s@]+@[^\s]+)", re.IGNORECASE)
 _AGY_LOG_EMAIL_RE = re.compile(r"applyAuthResult:\s*email=([^\s,]+)")
 _AGY_REFRESH_RE = re.compile(r"Refreshes\s+in\s+(?:(\d+)d\s*)?(?:(\d+)h\s*)?(?:(\d+)m)?", re.IGNORECASE)
-_AGY_PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+_AGY_PCT_RE = re.compile(r"\]\s*(\d+(?:\.\d+)?)\s*%?|(\d+(?:\.\d+)?)\s*%")
 
 
 def _load_aes_key(data_dir: Path) -> bytes | None:
@@ -352,8 +352,10 @@ def _parse_agy_group_block(block: str, now_ts: float) -> tuple[list[str], dict[s
         if active_win:
             m_pct = _AGY_PCT_RE.search(ln)
             if m_pct and windows[active_win]["percentage"] is None:
-                windows[active_win]["percentage"] = round(float(m_pct.group(1)), 1)
-                continue
+                raw_pct = m_pct.group(1) or m_pct.group(2)
+                if raw_pct is not None:
+                    windows[active_win]["percentage"] = round(float(raw_pct), 1)
+                    continue
             if "refreshes in" in low and windows[active_win]["reset_time"] is None:
                 windows[active_win]["reset_time"] = _parse_refresh_timestamp(ln, now_ts)
                 continue
@@ -444,7 +446,12 @@ def parse_agy_usage_text(
     _add_group("gemini", "Gemini", "gemini", gem_models, gem_wins)
     _add_group("3p", "Claude / GPT", "3p", claude_models, claude_wins)
 
-    if not summary_groups:
+    has_any_pct = any(
+        w.get("percentage") is not None
+        for g in summary_groups
+        for w in g.get("windows") or []
+    )
+    if not summary_groups or not has_any_pct:
         return None
 
     return {

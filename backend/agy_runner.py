@@ -2886,6 +2886,15 @@ async def run_herdr_slash_command(
                 after_screen = after_res.get("text", "") if after_res.get("ok") else ""
                 extracted = extract_slash_output(before_screen, after_screen, cmd)
 
+            if "CLAUDE AND GPT MODELS" not in extracted and ("pgdn" in extracted.lower() or "of " in extracted.lower()):
+                await _run_herdr_cmd(_herdr_cmd_args(machine, ["pane", "send-keys", raw_id, "End"]))
+                await asyncio.sleep(0.35)
+                page2_res = await asyncio.to_thread(read_herdr_pane, pane_id, 120)
+                page2_screen = page2_res.get("text", "") if page2_res.get("ok") else ""
+                page2_ext = extract_slash_output(before_screen, page2_screen, cmd)
+                if page2_ext:
+                    extracted = f"{extracted}\n{page2_ext}"
+
             await _run_herdr_cmd(_herdr_cmd_args(machine, ["pane", "send-keys", raw_id, "Escape"]))
             return {
                 "ok": True,

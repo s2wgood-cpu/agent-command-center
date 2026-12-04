@@ -4751,9 +4751,10 @@ function buildCockpitAccountCardHtml(acc) {
     ? items
         .map((it) => {
           const isExh = Boolean(it.weeklyExhausted);
-          const pct = isExh ? 0 : Math.max(0, Math.min(100, Number(it.percentage ?? 0)));
-          const stateCls = isExh ? "is-muted" : pct <= 20 ? "is-danger" : pct <= 50 ? "is-warn" : "";
-          const pctText = isExh ? "—" : `${pct}%`;
+          const hasPct = typeof it.percentage === "number" && Number.isFinite(it.percentage);
+          const pct = isExh || !hasPct ? 0 : Math.max(0, Math.min(100, Number(it.percentage)));
+          const stateCls = isExh || !hasPct ? "is-muted" : pct <= 20 ? "is-danger" : pct <= 50 ? "is-warn" : "";
+          const pctText = isExh || !hasPct ? "—" : `${pct}%`;
           const subText = isExh ? "주간 한도 도달" : formatCockpitCountdown(it.reset_time);
           return `
             <div class="ck-tile${isExh ? " is-exhausted" : ""}">
