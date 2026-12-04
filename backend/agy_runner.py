@@ -17,8 +17,15 @@ from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-HERDR_BIN = os.environ.get("HERDR_BIN") or shutil.which("herdr") or "/usr/local/bin/herdr"
-HERDR_SOCKET = os.environ.get("HERDR_SOCKET_PATH") or str(Path.home() / ".config" / "herdr" / "herdr.sock")
+def _default_herdr_socket() -> str:
+    if os.name == "nt":
+        appdata = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
+        return str(appdata / "herdr" / "herdr.sock")
+    return str(Path.home() / ".config" / "herdr" / "herdr.sock")
+
+
+HERDR_BIN = os.environ.get("HERDR_BIN") or shutil.which("herdr") or ("herdr" if os.name == "nt" else "/usr/local/bin/herdr")
+HERDR_SOCKET = os.environ.get("HERDR_SOCKET_PATH") or _default_herdr_socket()
 BRAIN_DIR = Path.home() / ".gemini" / "antigravity-cli" / "brain"
 ACCOUNTS_DIR = Path.home() / ".gemini" / "accounts"
 ALLOWED_HERDR_KEYS = {
@@ -1629,6 +1636,7 @@ def _fetch_herdr_scope_panes(
     out: list[dict[str, Any]] = []
     remote_latest: tuple[str, float] | None = None
     remote_account_email: str | None = None
+    local_account_email: str | None = None
 
     for ag in raw_items:
         sess = ag.get("agent_session") or {}
@@ -1708,6 +1716,15 @@ def _fetch_herdr_scope_panes(
             m_acc = re.match(r"^\[([^\]]+)\]\s*agy$", raw_title.strip(), re.IGNORECASE)
             if m_acc:
                 pane_account = m_acc.group(1).strip().lower()
+        if not machine and agent_kind == "agy" and not pane_account_email:
+            if local_account_email is None:
+                from .cockpit_service import discover_local_agy_email
+
+                local_account_email = discover_local_agy_email()
+            if local_account_email and "@" in local_account_email:
+                pane_account_email = local_account_email
+                if not pane_account:
+                    pane_account = local_account_email.split("@", 1)[0].lower()
 
         agent_status = raw_agent_status
         if pending_question is not None and raw_agent_status != "blocked":

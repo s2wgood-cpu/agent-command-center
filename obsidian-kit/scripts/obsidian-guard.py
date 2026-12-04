@@ -8,6 +8,13 @@ import sys
 import unicodedata
 from pathlib import Path
 
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
 VAULT = Path(os.environ.get("OBSIDIAN_VAULT_DIR") or (Path.home() / "Obsidian" / "my-vault")).expanduser().resolve()
 WORK_ROOT = (VAULT / "작업-로그").resolve()
 WORK_PROJECTS = (WORK_ROOT / "프로젝트").resolve()

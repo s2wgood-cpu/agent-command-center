@@ -2,15 +2,56 @@
 """flock-safe Obsidian Project Work Log CLI (v3.11+ Pure-Char Limit + Auto-Rotate)."""
 from __future__ import annotations
 import argparse
-import fcntl
+from contextlib import contextmanager
 import os
 import re
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-KST = ZoneInfo("Asia/Seoul")
+try:
+    import fcntl  # type: ignore[import-not-found]
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt  # type: ignore[import-not-found]
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
+
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+try:
+    KST = ZoneInfo("Asia/Seoul")
+except Exception:
+    KST = timezone(timedelta(hours=9))
+
+
+@contextmanager
+def _file_lock(file_obj):
+    """Acquire an exclusive advisory lock across POSIX (fcntl) and Windows (msvcrt)."""
+    if fcntl is not None:
+        fcntl.flock(file_obj.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(file_obj.fileno(), fcntl.LOCK_UN)
+    elif msvcrt is not None:
+        file_obj.seek(0)
+        msvcrt.locking(file_obj.fileno(), msvcrt.LK_LOCK, 1)
+        try:
+            yield
+        finally:
+            file_obj.seek(0)
+            msvcrt.locking(file_obj.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        yield
 
 
 def get_vault_paths(vault_override: str = "") -> tuple[Path, Path, Path, Path]:
@@ -238,8 +279,7 @@ def _archive_blocks(master: Path, blocks_newest_first: list[str], today_iso: str
         return 0
     arch = ensure_archive_file(master)
     with open(arch, "r+", encoding="utf-8") as af:
-        fcntl.flock(af.fileno(), fcntl.LOCK_EX)
-        try:
+        with _file_lock(af):
             atxt = af.read()
             payload = "\n\n".join(blocks_newest_first)
             atxt = insert_below_marker_or_top(atxt, payload, ARCHIVE_TOP_MARKER)
@@ -248,8 +288,6 @@ def _archive_blocks(master: Path, blocks_newest_first: list[str], today_iso: str
             af.write(atxt)
             af.truncate()
             af.flush()
-        finally:
-            fcntl.flock(af.fileno(), fcntl.LOCK_UN)
     return len(blocks_newest_first)
 
 
@@ -324,8 +362,7 @@ def prepend_entry(
     demoted_count = 0
     rotated_count = 0
     with open(master, "r+", encoding="utf-8") as f:
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-        try:
+        with _file_lock(f):
             content = f.read()
             if demote_patterns:
                 content, demoted_count = demote_matching_entries(content, master, demote_patterns, today_iso)
@@ -340,8 +377,6 @@ def prepend_entry(
             f.write(new_content)
             f.truncate()
             f.flush()
-        finally:
-            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
     return master, demoted_count, rotated_count
 
 

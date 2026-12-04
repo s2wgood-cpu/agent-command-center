@@ -6,6 +6,7 @@ import datetime as dt
 import mimetypes
 import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
@@ -16,11 +17,12 @@ def get_default_allowed_roots() -> dict[str, Path]:
     """Build safe default browsable file roots from env vars and user home."""
     workspace = Path(os.environ.get("ACC_WORKSPACE_DIR") or Path.home()).expanduser()
     obsidian = Path(os.environ.get("OBSIDIAN_VAULT_DIR") or (Path.home() / "Obsidian" / "my-vault")).expanduser()
+    tmp_root = Path(tempfile.gettempdir()) if os.name == "nt" else Path("/tmp")
     return {
         "uploads": Path(__file__).resolve().parent.parent / "data" / "uploads",
         "workspace": workspace,
         "obsidian": obsidian,
-        "tmp": Path("/tmp"),
+        "tmp": tmp_root,
         "agy_brain": Path.home() / ".gemini" / "antigravity-cli" / "brain",
     }
 

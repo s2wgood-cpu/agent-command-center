@@ -104,6 +104,7 @@ const state = {
   splitUploading: {},
   settings: {},
   cockpit: null,
+  novelStatus: null,
   cockpitSubTab: "accounts",
   cockpitFilter: "all", // "all" | "ready_5h" | "has_flow" | "paid"
   cockpitSort: "current_first",
@@ -3332,6 +3333,8 @@ function connectWS({ force = false } = {}) {
           state.herdrSteps[p.pane_id] = p.task_steps || null;
         }
       }
+      renderQuestionCard();
+      renderStepsBar();
       deferWhileTyping("herdr_updated", () => {
         const baselineMap = _herdrRenderedStatusMap;
         _herdrRenderedStatusMap = new Map(state.herdrPanes.map((p) => [p.pane_id, p.agent_status]));
@@ -4592,7 +4595,7 @@ function getCockpitUsablePct(acc, key) {
   return typeof m.percentage === "number" ? m.percentage : -1;
 }
 
-async function loadCockpitState({ silent = false } = {}) {
+async function loadCockpitState({ silent = false, refresh = false } = {}) {
   if (!silent) {
     state.cockpitLoading = true;
     if (state.activeView === "cockpit") {
@@ -4600,8 +4603,19 @@ async function loadCockpitState({ silent = false } = {}) {
     }
   }
   try {
-    const res = await api("/api/cockpit/state");
-    state.cockpit = res;
+    const ckUrl = refresh ? "/api/cockpit/state?refresh=1" : "/api/cockpit/state";
+    const [ckResult, novelResult] = await Promise.allSettled([
+      api(ckUrl),
+      api("/api/novel/status"),
+    ]);
+    if (ckResult.status === "fulfilled") {
+      state.cockpit = ckResult.value;
+    } else {
+      state.cockpit = state.cockpit || { ok: false, error: ckResult.reason?.message || "load failed", meta: {}, accounts: [] };
+    }
+    if (novelResult.status === "fulfilled") {
+      state.novelStatus = novelResult.value;
+    }
     renderSidebar();
   } catch (err) {
     state.cockpit = state.cockpit || { ok: false, error: err.message, meta: {}, accounts: [] };
@@ -4827,6 +4841,7 @@ function mountCockpitShell(host) {
 
       <section id="ck-panel-accounts" class="ck-panel" role="tabpanel">
         <div id="ck-accounts-kpis" class="cockpit-kpis"></div>
+        <div id="ck-novel-card" class="ck-novel-section" hidden></div>
 
         <div class="ck-filter-row">
           <div class="ck-chip-group" role="group" aria-label="계정 빠른 필터">
@@ -4865,7 +4880,7 @@ function mountCockpitShell(host) {
   `;
 
   $("#btn-cockpit-refresh")?.addEventListener("click", () => {
-    loadCockpitState();
+    loadCockpitState({ refresh: true });
   });
 
   for (const chip of $$("#cockpit-shell [data-ck-filter]")) {
@@ -4979,7 +4994,60 @@ function renderCockpitView() {
     c.classList.toggle("is-active", (c.dataset.ckFilter || "all") === state.cockpitFilter);
   }
 
+  renderNovelStatusCard();
   renderCockpitGridOnly();
+}
+
+function renderNovelStatusCard() {
+  const host = $("#ck-novel-card");
+  if (!host) return;
+  const novel = state.novelStatus;
+  if (!novel || !novel.available) {
+    host.hidden = true;
+    host.innerHTML = "";
+    return;
+  }
+
+  host.hidden = false;
+  const latest = novel.latest_chapter;
+  const snap = novel.snapshot || {};
+  const recent = Array.isArray(novel.recent_chapters) ? novel.recent_chapters : [];
+  const totalCharsStr = Number(novel.total_chars || 0).toLocaleString("ko-KR");
+  const latestTitle = latest ? `${latest.number}화 · ${latest.title}` : "-";
+  const latestChars = latest ? `${Number(latest.char_count || 0).toLocaleString("ko-KR")}자` : "-";
+  const updatedStr = novel.updated_at ? formatCockpitTime(novel.updated_at) : "-";
+
+  const snapEntries = ["위치", "동행", "소지금"]
+    .filter((k) => snap[k])
+    .map((k) => `<div class="ck-novel-snap-item"><span class="ck-novel-snap-key">${escapeHtml(k)}</span><span class="ck-novel-snap-val">${escapeHtml(snap[k])}</span></div>`)
+    .join("");
+
+  const recentChips = recent
+    .map((ch) => `<span class="ck-novel-ch-chip" title="${escapeHtml(`${ch.number}화 ${ch.title} (${Number(ch.char_count || 0).toLocaleString("ko-KR")}자)`)}">${escapeHtml(`${ch.number}화`)} <small>${Number(ch.char_count || 0).toLocaleString("ko-KR")}자</small></span>`)
+    .join("");
+
+  host.innerHTML = `
+    <article class="ck-novel-card">
+      <div class="ck-novel-head">
+        <div class="ck-novel-title-wrap">
+          <span class="ck-novel-badge">집필 프로젝트 · ${escapeHtml(novel.version || "v4")}</span>
+          <h3 class="ck-novel-title">📖 《${escapeHtml(novel.title || "소설")}》</h3>
+        </div>
+        <div class="ck-novel-stats">
+          <span class="ck-novel-stat"><strong>${Number(novel.chapter_count || 0)}</strong>화 완료</span>
+          <span class="ck-novel-stat">누적 <strong>${totalCharsStr}</strong>자</span>
+          <span class="ck-novel-stat muted">갱신 ${escapeHtml(updatedStr)}</span>
+        </div>
+      </div>
+      <div class="ck-novel-latest">
+        <span class="ck-novel-latest-label">최신 회차</span>
+        <strong class="ck-novel-latest-title">${escapeHtml(latestTitle)}</strong>
+        <span class="ck-novel-latest-chars">(${escapeHtml(latestChars)})</span>
+      </div>
+      ${snapEntries ? `<div class="ck-novel-snap-list">${snapEntries}</div>` : ""}
+      ${recentChips ? `<div class="ck-novel-recent"><span class="ck-novel-recent-label">최근 작업</span>${recentChips}</div>` : ""}
+    </article>
+  `;
 }
 
 function switchMainView(view) {

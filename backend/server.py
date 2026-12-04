@@ -50,7 +50,13 @@ from .agy_runner import (
     slash_unsupported_error,
     upload_file_to_remote_machine,
 )
-from .cockpit_service import load_cockpit_state
+from .cockpit_service import (
+    AGY_QUOTA_CACHE_TTL_SEC,
+    load_cockpit_state,
+    parse_agy_usage_text,
+    save_agy_quota_cache,
+)
+from .novel_service import load_novel_status
 from .config_store import ConfigStore
 from .file_service import (
     DEFAULT_ALLOWED_ROOTS,
@@ -437,7 +443,7 @@ class HubRuntime:
             except Exception as exc:
                 log.debug("HerdrWatcher tick error: %s", exc)
             try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=2)
+                await asyncio.wait_for(self._stop_event.wait(), timeout=1.0)
             except asyncio.TimeoutError:
                 pass
 
@@ -1048,6 +1054,9 @@ def create_app(
                 }
 
         scr = await asyncio.to_thread(read_herdr_pane, pane_id, 140)
+        pq = pane.get("pending_question")
+        if pq is None and pane.get("agent") == "agy" and pane.get("agent_status") == "blocked":
+            pq = await asyncio.to_thread(detect_terminal_approval_prompt, pane_id)
         return {
             "ok": True,
             "pane_id": pane_id,
@@ -1055,6 +1064,8 @@ def create_app(
             "agent_status": pane.get("agent_status", "idle"),
             "messages": [],
             "screen_text": scr.get("text", "") if scr.get("ok") else "",
+            "pending_question": pq,
+            "task_steps": pane.get("task_steps"),
         }
 
     @app.get("/api/herdr/panes/{pane_id}/screen")
@@ -1541,10 +1552,52 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ok": True, "file": saved}
 
+    _cockpit_refresh_lock = asyncio.Lock()
+
     @app.get("/api/cockpit/state")
-    async def api_cockpit_state():
+    async def api_cockpit_state(refresh: bool = Query(False)):
         data = await asyncio.to_thread(load_cockpit_state)
+        meta = data.get("meta") or {}
+        if meta.get("source") == "local_agy":
+            latest_ts = int(meta.get("latest_updated_at") or 0)
+            stale = latest_ts <= 0 or (time.time() - latest_ts) >= AGY_QUOTA_CACHE_TTL_SEC
+            if refresh or stale:
+                async with _cockpit_refresh_lock:
+                    data = await asyncio.to_thread(load_cockpit_state)
+                    meta = data.get("meta") or {}
+                    latest_ts = int(meta.get("latest_updated_at") or 0)
+                    stale = latest_ts <= 0 or (time.time() - latest_ts) >= AGY_QUOTA_CACHE_TTL_SEC
+                    if refresh or stale:
+                        try:
+                            panes = await asyncio.to_thread(list_herdr_agents)
+                            idle_agy = next(
+                                (
+                                    p
+                                    for p in panes
+                                    if not p.get("machine")
+                                    and p.get("agent") == "agy"
+                                    and p.get("agent_status") in {"idle", "done"}
+                                ),
+                                None,
+                            )
+                            if idle_agy:
+                                res = await run_herdr_slash_command(str(idle_agy["pane_id"]), "/usage")
+                                if res.get("ok") and res.get("text"):
+                                    fallback_email = str(idle_agy.get("account_email") or "")
+                                    parsed = parse_agy_usage_text(
+                                        str(res["text"]),
+                                        fallback_email=fallback_email,
+                                    )
+                                    if parsed:
+                                        await asyncio.to_thread(save_agy_quota_cache, parsed)
+                                        data = await asyncio.to_thread(load_cockpit_state)
+                        except Exception as exc:
+                            log.warning("Local agy /usage refresh failed: %s", exc)
         return {**data, "flow_scanning": False}
+
+    @app.get("/api/novel/status")
+    async def api_novel_status():
+        return await asyncio.to_thread(load_novel_status)
 
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket):

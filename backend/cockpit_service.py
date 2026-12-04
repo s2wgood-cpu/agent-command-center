@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import sqlite3
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -19,12 +21,20 @@ except ImportError:
     AESGCM = None  # type: ignore[assignment]
 
 COCKPIT_DATA_DIR = Path.home() / ".antigravity_cockpit"
+AGY_CLI_DIR = Path.home() / ".gemini" / "antigravity-cli"
+AGY_QUOTA_CACHE_PATH = Path(__file__).resolve().parent.parent / "data" / "agy_quota_cache.json"
+AGY_QUOTA_CACHE_TTL_SEC = 180
 FLOW_SNAPSHOT_PATH = Path.home() / ".aside" / "flow_credit_snapshot.json"
 FLOW_SCAN_SCRIPT = COCKPIT_DATA_DIR / "flow_credit_fast_scan.py"
 FLOW_MUSIC_SNAPSHOT_PATH = Path.home() / ".aside" / "flow_music_credit_snapshot.json"
 FLOW_MUSIC_SCAN_SCRIPT = COCKPIT_DATA_DIR / "flow_music_credit_scan.py"
 SWARM_STATE_PATH = Path.home() / ".local" / "state" / "swarm-engine" / "tasks.json"
 KEY_FILENAME = "secure-account-storage.key"
+
+_AGY_EMAIL_RE = re.compile(r"Account:\s*([^\s@]+@[^\s]+)", re.IGNORECASE)
+_AGY_LOG_EMAIL_RE = re.compile(r"applyAuthResult:\s*email=([^\s,]+)")
+_AGY_REFRESH_RE = re.compile(r"Refreshes\s+in\s+(?:(\d+)d\s*)?(?:(\d+)h\s*)?(?:(\d+)m)?", re.IGNORECASE)
+_AGY_PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
 
 
 def _load_aes_key(data_dir: Path) -> bytes | None:
@@ -283,11 +293,211 @@ def _detect_current_account(cdir: Path) -> tuple[str, str]:
     return cur_id, cur_email
 
 
+def discover_local_agy_email(cli_dir: Path | None = None) -> str:
+    """Return active local `agy` account email from oauth token file or `cli.log`."""
+    base = cli_dir or AGY_CLI_DIR
+    tok_file = base / "antigravity-oauth-token"
+    if tok_file.exists():
+        try:
+            obj = json.loads(tok_file.read_text(encoding="utf-8", errors="replace"))
+            email = str(obj.get("id_token_email") or "").strip().lower()
+            if "@" in email:
+                return email
+        except Exception:
+            pass
+    log_file = base / "cli.log"
+    if log_file.exists():
+        try:
+            tail = log_file.read_text(encoding="utf-8", errors="replace")[-65536:]
+            matches = _AGY_LOG_EMAIL_RE.findall(tail)
+            for candidate in reversed(matches):
+                email = candidate.strip().lower()
+                if "@" in email:
+                    return email
+        except Exception:
+            pass
+    return ""
+
+
+def _parse_refresh_timestamp(line: str, now_ts: float) -> int | None:
+    m = _AGY_REFRESH_RE.search(line)
+    if not m:
+        return None
+    days = int(m.group(1) or 0)
+    hours = int(m.group(2) or 0)
+    mins = int(m.group(3) or 0)
+    delta = days * 86400 + hours * 3600 + mins * 60
+    return int(now_ts + delta) if delta > 0 else None
+
+
+def _parse_agy_group_block(block: str, now_ts: float) -> tuple[list[str], dict[str, dict[str, Any]]]:
+    models: list[str] = []
+    windows: dict[str, dict[str, Any]] = {}
+    lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+    active_win = ""
+    for ln in lines:
+        low = ln.lower()
+        if low.startswith("models within this group:"):
+            raw_models = ln.split(":", 1)[1]
+            models = [m.strip() for m in raw_models.split(",") if m.strip()]
+            continue
+        if "weekly limit remaining" in low:
+            active_win = "weekly"
+            windows.setdefault(active_win, {"percentage": None, "reset_time": None})
+            continue
+        if "five hour limit remaining" in low or "5-hour limit remaining" in low:
+            active_win = "5h"
+            windows.setdefault(active_win, {"percentage": None, "reset_time": None})
+            continue
+        if active_win:
+            m_pct = _AGY_PCT_RE.search(ln)
+            if m_pct and windows[active_win]["percentage"] is None:
+                windows[active_win]["percentage"] = round(float(m_pct.group(1)), 1)
+                continue
+            if "refreshes in" in low and windows[active_win]["reset_time"] is None:
+                windows[active_win]["reset_time"] = _parse_refresh_timestamp(ln, now_ts)
+                continue
+            if "quota available" in low:
+                windows[active_win]["reset_time"] = None
+    return models, windows
+
+
+def parse_agy_usage_text(
+    text: str,
+    *,
+    fallback_email: str = "",
+    now_ts: float | None = None,
+) -> dict[str, Any] | None:
+    """Parse `agy` `/usage` TUI text into a Cockpit-compatible account summary DTO."""
+    if not text or ("GEMINI MODELS" not in text and "CLAUDE AND GPT MODELS" not in text):
+        return None
+    ts = float(now_ts if now_ts is not None else time.time())
+    m_email = _AGY_EMAIL_RE.search(text)
+    email = (m_email.group(1).strip().lower() if m_email else "") or fallback_email.strip().lower()
+    if not email:
+        return None
+
+    gem_idx = text.find("GEMINI MODELS")
+    claude_idx = text.find("CLAUDE AND GPT MODELS")
+    gem_block = ""
+    claude_block = ""
+    if gem_idx != -1:
+        end_idx = claude_idx if claude_idx > gem_idx else len(text)
+        gem_block = text[gem_idx:end_idx]
+    if claude_idx != -1:
+        end_idx = text.find("Within each group", claude_idx)
+        claude_block = text[claude_idx : end_idx if end_idx != -1 else len(text)]
+
+    gem_models, gem_wins = _parse_agy_group_block(gem_block, ts) if gem_block else ([], {})
+    claude_models, claude_wins = _parse_agy_group_block(claude_block, ts) if claude_block else ([], {})
+
+    summary_groups: list[dict[str, Any]] = []
+    models_out: list[dict[str, Any]] = []
+
+    def _add_group(group_id: str, group_name: str, win_prefix: str, grp_models: list[str], wins: dict[str, dict[str, Any]]) -> None:
+        if not wins:
+            return
+        win_list: list[dict[str, Any]] = []
+        wk = wins.get("weekly")
+        wk_exhausted = bool(wk and wk.get("percentage") is not None and float(wk["percentage"]) <= 0)
+        if wk is not None:
+            win_list.append(
+                {
+                    "id": f"{win_prefix}-weekly",
+                    "percentage": wk.get("percentage"),
+                    "period": "weekly",
+                    "reset_time": wk.get("reset_time"),
+                    "summary_exhausted": wk_exhausted,
+                }
+            )
+        h5 = wins.get("5h")
+        if h5 is not None:
+            win_list.append(
+                {
+                    "id": f"{win_prefix}-5h",
+                    "percentage": h5.get("percentage"),
+                    "period": "5h",
+                    "reset_time": h5.get("reset_time"),
+                    "summary_exhausted": wk_exhausted,
+                }
+            )
+        summary_groups.append(
+            {
+                "id": group_id,
+                "name": group_name,
+                "models": grp_models,
+                "windows": win_list,
+            }
+        )
+        rep_pct = (h5 or wk or {}).get("percentage")
+        rep_reset = (h5 or wk or {}).get("reset_time")
+        for mname in grp_models:
+            models_out.append(
+                {
+                    "name": mname.lower(),
+                    "display_name": mname,
+                    "percentage": rep_pct,
+                    "reset_time": rep_reset,
+                }
+            )
+
+    _add_group("gemini", "Gemini", "gemini", gem_models, gem_wins)
+    _add_group("3p", "Claude / GPT", "3p", claude_models, claude_wins)
+
+    if not summary_groups:
+        return None
+
+    return {
+        "id": f"agy:{email}",
+        "email": email,
+        "name": email.split("@", 1)[0],
+        "is_current": True,
+        "disabled": False,
+        "disabled_reason": None,
+        "subscription_tier": "AGY",
+        "usage_updated_at": int(ts),
+        "quota_error": None,
+        "models": models_out,
+        "summary_groups": summary_groups,
+        "flow": None,
+        "flow_music": None,
+    }
+
+
+def save_agy_quota_cache(account_dto: dict[str, Any], cache_path: Path | None = None) -> None:
+    path = cache_path or AGY_QUOTA_CACHE_PATH
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(account_dto, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def load_agy_quota_cache(cache_path: Path | None = None) -> dict[str, Any] | None:
+    path = cache_path or AGY_QUOTA_CACHE_PATH
+    if not path.exists():
+        return None
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) and obj.get("email") else None
+    except Exception:
+        return None
+
+
+def _is_default_cockpit_dir(cdir: Path) -> bool:
+    try:
+        return cdir.resolve() == (Path.home() / ".antigravity_cockpit").resolve()
+    except OSError:
+        return cdir == COCKPIT_DATA_DIR
+
+
 def load_cockpit_state(
     *,
     data_dir: Path | None = None,
     flow_path: Path | None = None,
     flow_music_path: Path | None = None,
+    agy_cache_path: Path | None = None,
+    agy_cli_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Load local Cockpit Tools 1.5.3 account quotas and Flow/Flow Music credits cleanly."""
     cdir = data_dir or COCKPIT_DATA_DIR
@@ -364,6 +574,43 @@ def load_cockpit_state(
                 }
             )
 
+    if not accounts and _is_default_cockpit_dir(cdir):
+        cached_agy = load_agy_quota_cache(agy_cache_path)
+        local_email = discover_local_agy_email(agy_cli_dir)
+        if cached_agy:
+            if local_email and cached_agy.get("email", "").lower() != local_email:
+                cached_agy = None
+        if cached_agy:
+            accounts = [cached_agy]
+            current_account_id = str(cached_agy.get("id") or "")
+            cockpit_version = "agy-cli"
+            source_name = "local_agy"
+        elif local_email:
+            accounts = [
+                {
+                    "id": f"agy:{local_email}",
+                    "email": local_email,
+                    "name": local_email.split("@", 1)[0],
+                    "is_current": True,
+                    "disabled": False,
+                    "disabled_reason": None,
+                    "subscription_tier": "AGY",
+                    "usage_updated_at": 0,
+                    "quota_error": {"message": "현황판 새로고침 시 /usage 쿼터를 불러옵니다."},
+                    "models": [],
+                    "summary_groups": [],
+                    "flow": flow_map.get(local_email),
+                    "flow_music": flow_music_map.get(local_email),
+                }
+            ]
+            current_account_id = f"agy:{local_email}"
+            cockpit_version = "agy-cli"
+            source_name = "local_agy"
+        else:
+            source_name = "local_cockpit"
+    else:
+        source_name = "local_cockpit"
+
     accounts.sort(key=lambda a: (not a["is_current"], a["email"].lower()))
 
     flow_total = sum(int((a["flow"] or {}).get("total") or 0) for a in accounts if a.get("flow"))
@@ -376,7 +623,7 @@ def load_cockpit_state(
         for em in sorted(flow_music_map)
         if em not in cockpit_emails
     ]
-    updated_vals = [int(a["usage_updated_at"]) for a in accounts if isinstance(a.get("usage_updated_at"), (int, float))]
+    updated_vals = [int(a["usage_updated_at"]) for a in accounts if isinstance(a.get("usage_updated_at"), (int, float)) and int(a["usage_updated_at"]) > 0]
 
     meta = {
         "total_accounts": len(accounts),
@@ -392,7 +639,7 @@ def load_cockpit_state(
         "flow_music_extra_accounts": flow_music_extra_accounts,
         "latest_updated_at": max(updated_vals) if updated_vals else 0,
         "cockpit_version": cockpit_version,
-        "source": "local_cockpit",
+        "source": source_name,
     }
 
     return {"ok": True, "meta": meta, "accounts": accounts}

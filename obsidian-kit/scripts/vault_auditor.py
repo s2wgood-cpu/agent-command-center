@@ -15,11 +15,21 @@ import unicodedata
 import urllib.error
 import urllib.request
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-KST = ZoneInfo("Asia/Seoul")
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+try:
+    KST = ZoneInfo("Asia/Seoul")
+except Exception:
+    KST = timezone(timedelta(hours=9))
 
 # 검사 제외 폴더 (아카이브 및 비공개 격리 폴더는 고아 감시 대상에서 제외)
 EXCLUDE_DIRS = {
