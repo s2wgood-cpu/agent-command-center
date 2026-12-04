@@ -1,0 +1,29 @@
+{
+  "settings": {
+    "shared_git_repo": "",
+    "git_poll_seconds": 8,
+    "auto_relay_wake": false,
+    "macos_notify": false,
+    "discord_webhook_url": "",
+    "slack_webhook_url": ""
+  },
+  "agents": [
+    {
+      "id": "main-agent",
+      "name": "Main Agent",
+      "driver": "local_agy",
+      "default_mode": "direct",
+      "inbox_id": "main-agent",
+      "enabled": true,
+      "color": "#6366f1",
+      "description": "Local CLI / Herdr agent",
+      "cwd": "",
+      "model": "",
+      "herdr_match": ""
+    }
+  ],
+  "workspaces": {
+    "tabs": [],
+    "active_id": ""
+  }
+}

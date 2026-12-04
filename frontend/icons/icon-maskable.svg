@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <radialGradient id="bgMask" cx="35%" cy="25%" r="85%">
+      <stop offset="0%" stop-color="#27252b"/>
+      <stop offset="55%" stop-color="#16151a"/>
+      <stop offset="100%" stop-color="#101014"/>
+    </radialGradient>
+    <linearGradient id="boltGradM" x1="25%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#ffc3a6"/>
+      <stop offset="42%" stop-color="#e07b58"/>
+      <stop offset="100%" stop-color="#b84824"/>
+    </linearGradient>
+    <radialGradient id="auraGradM" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#d97757" stop-opacity="0.34"/>
+      <stop offset="65%" stop-color="#d97757" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#d97757" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="arcGradM" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f2a283" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#c65d3b" stop-opacity="0.14"/>
+    </linearGradient>
+    <radialGradient id="greenDotM" cx="35%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#86efac"/>
+      <stop offset="60%" stop-color="#4ade80"/>
+      <stop offset="100%" stop-color="#16a34a"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Full-bleed dark canvas for Android adaptive maskable & Apple touch icon -->
+  <rect x="0" y="0" width="512" height="512" fill="url(#bgMask)"/>
+  <circle cx="256" cy="256" r="185" fill="url(#auraGradM)"/>
+
+  <!-- Inner safe-zone emblem (~70% scale centered at 256,256) -->
+  <g transform="translate(256 256) scale(0.76) translate(-256 -256)">
+    <circle cx="256" cy="256" r="168" stroke="#ffffff" stroke-opacity="0.08" stroke-width="2.5"/>
+    <circle cx="256" cy="256" r="118" stroke="#ffffff" stroke-opacity="0.09" stroke-width="2.5" stroke-dasharray="7 9"/>
+    <path d="M 137 137 A 168 168 0 0 1 398 166" stroke="url(#arcGradM)" stroke-width="4.5" stroke-linecap="round"/>
+    <path d="M 278 122 L 172 268 L 248 268 L 232 390 L 342 240 L 264 240 Z"
+          fill="url(#boltGradM)"
+          stroke="#ffd6c2"
+          stroke-opacity="0.45"
+          stroke-width="2.8"
+          stroke-linejoin="round"/>
+    <circle cx="388" cy="146" r="22" fill="#4ade80" fill-opacity="0.20"/>
+    <circle cx="388" cy="146" r="11.5" fill="url(#greenDotM)" stroke="#131317" stroke-width="3"/>
+  </g>
+</svg>

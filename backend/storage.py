@@ -1,0 +1,311 @@
+"""SQLite WAL storage for hub messages, wake logs, and seen inbox items."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+
+class HubStorage:
+    """Thread-safe SQLite WAL persistence layer for Agent Command Center."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=15, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        return conn
+
+    def _init_db(self) -> None:
+        with self._lock, self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    channel_id TEXT NOT NULL,
+                    sender TEXT NOT NULL,
+                    target_agent TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'done',
+                    meta_json TEXT NOT NULL DEFAULT '{}',
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_messages_channel_time
+                    ON messages(channel_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS wake_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    agent_id TEXT NOT NULL,
+                    trigger_source TEXT NOT NULL,
+                    file_path TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL,
+                    detail TEXT NOT NULL DEFAULT '',
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_wake_logs_time
+                    ON wake_logs(created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS seen_inbox (
+                    file_key TEXT PRIMARY KEY,
+                    state TEXT NOT NULL,
+                    sha TEXT NOT NULL DEFAULT '',
+                    seen_at REAL NOT NULL
+                );
+                """
+            )
+
+    def add_message(
+        self,
+        channel_id: str,
+        sender: str,
+        target_agent: str,
+        mode: str,
+        content: str,
+        status: str = "done",
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        now = time.time()
+        meta_str = json.dumps(meta or {}, ensure_ascii=False)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO messages (channel_id, sender, target_agent, mode, content, status, meta_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (channel_id, sender, target_agent, mode, content, status, meta_str, now),
+            )
+            msg_id = cur.lastrowid
+        return {
+            "id": msg_id,
+            "channel_id": channel_id,
+            "sender": sender,
+            "target_agent": target_agent,
+            "mode": mode,
+            "content": content,
+            "status": status,
+            "meta": meta or {},
+            "created_at": now,
+        }
+
+    def update_message(
+        self,
+        msg_id: int,
+        *,
+        content: str | None = None,
+        status: str | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
+            if not row:
+                return None
+            new_content = content if content is not None else row["content"]
+            new_status = status if status is not None else row["status"]
+            current_meta = json.loads(row["meta_json"] or "{}")
+            if meta is not None:
+                current_meta.update(meta)
+            conn.execute(
+                "UPDATE messages SET content = ?, status = ?, meta_json = ? WHERE id = ?",
+                (new_content, new_status, json.dumps(current_meta, ensure_ascii=False), msg_id),
+            )
+            updated = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
+        return self._row_to_message(updated)
+
+    def list_messages(self, channel_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            if channel_id and channel_id != "all":
+                rows = conn.execute(
+                    "SELECT * FROM messages WHERE channel_id = ? ORDER BY id DESC LIMIT ?",
+                    (channel_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM messages ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return [self._row_to_message(r) for r in reversed(rows)]
+
+    def has_message_for_rel_path(self, rel_path: str) -> bool:
+        if not rel_path:
+            return False
+        needle = f'"rel_path": "{rel_path}"'
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM messages WHERE meta_json LIKE ? LIMIT 1",
+                (f"%{needle}%",),
+            ).fetchone()
+        return row is not None
+
+    def fail_stale_streaming_messages(self) -> int:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE messages
+                SET status = 'error',
+                    content = CASE
+                        WHEN content IN (
+                            '응답 생성 중...',
+                            '웹 에이전트 응답 대기 중...',
+                            '앞 작업 완료 후 전송 대기 중...',
+                            '대화 압축(컴팩트) 진행 중...'
+                        )
+                        THEN '[중단] 서버 재기동으로 대기가 종료되었습니다'
+                        ELSE content
+                    END
+                WHERE status IN ('streaming', 'sending')
+                """
+            )
+            return cur.rowcount
+
+    def list_active_herdr_channels(self) -> list[str]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT channel_id FROM messages WHERE channel_id LIKE 'herdr:%'"
+            ).fetchall()
+        return [str(r["channel_id"]) for r in rows]
+
+    def get_latest_channel_message(
+        self,
+        channel_id: str,
+        *,
+        sender: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            if sender is not None:
+                row = conn.execute(
+                    "SELECT * FROM messages WHERE channel_id = ? AND sender = ? ORDER BY id DESC LIMIT 1",
+                    (channel_id, sender),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM messages WHERE channel_id = ? ORDER BY id DESC LIMIT 1",
+                    (channel_id,),
+                ).fetchone()
+        return self._row_to_message(row) if row else None
+
+    def has_message_for_transcript_step(
+        self,
+        channel_id: str,
+        conversation_id: str,
+        step_index: int,
+    ) -> bool:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT meta_json FROM messages WHERE channel_id = ? ORDER BY id DESC LIMIT 50",
+                (channel_id,),
+            ).fetchall()
+        for r in rows:
+            try:
+                meta = json.loads(r["meta_json"] or "{}")
+            except json.JSONDecodeError:
+                continue
+            if meta.get("conversation_id") == conversation_id and meta.get("step_index") == step_index:
+                return True
+        return False
+
+    def get_latest_step_for_session(
+        self,
+        channel_id: str,
+        conversation_id: str,
+    ) -> int:
+        if not channel_id or not conversation_id:
+            return -1
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT meta_json FROM messages WHERE channel_id = ? ORDER BY id DESC LIMIT 100",
+                (channel_id,),
+            ).fetchall()
+        max_step = -1
+        for r in rows:
+            try:
+                meta = json.loads(r["meta_json"] or "{}")
+            except json.JSONDecodeError:
+                continue
+            if meta.get("conversation_id") == conversation_id and isinstance(meta.get("step_index"), int):
+                max_step = max(max_step, int(meta["step_index"]))
+        return max_step
+
+    @staticmethod
+    def _row_to_message(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "channel_id": row["channel_id"],
+            "sender": row["sender"],
+            "target_agent": row["target_agent"],
+            "mode": row["mode"],
+            "content": row["content"],
+            "status": row["status"],
+            "meta": json.loads(row["meta_json"] or "{}"),
+            "created_at": row["created_at"],
+        }
+
+    def add_wake_log(
+        self,
+        agent_id: str,
+        trigger_source: str,
+        status: str,
+        *,
+        file_path: str = "",
+        detail: str = "",
+        duration_ms: int = 0,
+    ) -> dict[str, Any]:
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO wake_logs (agent_id, trigger_source, file_path, status, detail, duration_ms, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (agent_id, trigger_source, file_path, status, detail, duration_ms, now),
+            )
+            log_id = cur.lastrowid
+        return {
+            "id": log_id,
+            "agent_id": agent_id,
+            "trigger_source": trigger_source,
+            "file_path": file_path,
+            "status": status,
+            "detail": detail,
+            "duration_ms": duration_ms,
+            "created_at": now,
+        }
+
+    def list_wake_logs(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM wake_logs ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_seen_inbox(self) -> dict[str, dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT file_key, state, sha, seen_at FROM seen_inbox").fetchall()
+        return {r["file_key"]: dict(r) for r in rows}
+
+    def mark_inbox_seen(self, file_key: str, state: str, sha: str = "") -> None:
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO seen_inbox (file_key, state, sha, seen_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(file_key) DO UPDATE SET
+                    state = excluded.state,
+                    sha = excluded.sha,
+                    seen_at = excluded.seen_at
+                """,
+                (file_key, state, sha, now),
+            )

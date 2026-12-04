@@ -1,0 +1,554 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#faf9f7" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#111113" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="지휘소">
+  <title>지휘소 — Agent Command Center</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="/static/icons/icon.svg">
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
+  <link rel="stylesheet" href="/static/styles.css?v=portable-v1">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button type="button" id="btn-mobile-sidebar" class="icon-btn mobile-only" aria-label="에이전트 목록 열기">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16"/>
+          </svg>
+        </button>
+        <nav class="topbar-nav" aria-label="화면 전환">
+          <button type="button" id="btn-nav-hub" class="topbar-tab is-active" aria-current="page">
+            <span class="brand-glyph" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M13 3L4 14h7l-1 7 9-11h-7l1-7z"/>
+              </svg>
+            </span>
+            <span>지휘실</span>
+          </button>
+          <button type="button" id="btn-nav-cockpit" class="topbar-tab">
+            <span class="cockpit-glyph" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="9"/>
+                <path d="M12 12l4-4M8.5 16.5a5 5 0 0 1 7 0"/>
+                <circle cx="12" cy="12" r="1.3" fill="currentColor" stroke="none"/>
+              </svg>
+            </span>
+            <span>현황판</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="topbar-right">
+        <button type="button" id="btn-attention-jump" class="attention-jump-chip" hidden title="확인·승인 필요한 터미널로 이동"></button>
+        <button type="button" id="btn-install-pwa" class="pwa-install-btn" hidden title="브라우저에서 지휘소를 앱으로 설치">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="7 10 12 15 17 10"/>
+            <line x1="12" y1="15" x2="12" y2="3"/>
+          </svg>
+          <span>앱 설치</span>
+        </button>
+        <div id="pc-layout-switcher" class="pc-layout-switcher" role="group" aria-label="PC 화면 분할">
+          <button type="button" class="pc-layout-btn is-active" data-pc-layout="1" title="1열">1</button>
+          <button type="button" class="pc-layout-btn" data-pc-layout="2" title="2열">2</button>
+          <button type="button" class="pc-layout-btn" data-pc-layout="3" title="3열">3</button>
+          <button type="button" class="pc-layout-btn" data-pc-layout="4" title="4열">4</button>
+        </div>
+        <span id="ws-pill" class="ws-status" title="실시간 연결 상태">
+          <span class="ws-dot" aria-hidden="true"></span>
+          <span id="ws-text">연결 중</span>
+        </span>
+        <button type="button" id="btn-toggle-sound" class="icon-btn sound-toggle-btn" aria-label="알림음 켜기/끄기" aria-pressed="false" title="완료·승인 알림음 (꺼짐)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+            <path class="sound-wave" d="M15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14"/>
+            <line class="sound-mute-x" x1="22" y1="9" x2="16" y2="15"/>
+            <line class="sound-mute-x" x1="16" y1="9" x2="22" y2="15"/>
+          </svg>
+        </button>
+        <button type="button" id="btn-open-settings" class="icon-btn" aria-label="설정">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="main-layout">
+      <div id="sidebar-backdrop" class="scrim" hidden></div>
+
+      <!-- Left Rail: Warm Studio Sidebar -->
+      <aside id="sidebar" class="sidebar" aria-label="에이전트 및 터미널 목록">
+        <div class="sidebar-head">
+          <span class="sidebar-label">에이전트</span>
+          <button type="button" id="btn-add-agent" class="icon-btn" aria-label="에이전트 추가" title="에이전트 추가">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+              <path d="M12 5v14M5 12h14"/>
+            </svg>
+          </button>
+        </div>
+
+        <nav id="agent-list" class="agent-list"></nav>
+
+        <div class="sidebar-section-head">
+          <span class="sidebar-label">Herdr 터미널</span>
+          <span id="herdr-count" class="sidebar-count">0</span>
+        </div>
+        <nav id="herdr-list" class="agent-list herdr-list scroller"></nav>
+
+        <details id="disabled-agents-group" class="waiting-group" hidden>
+          <summary id="disabled-agents-summary">대기 중 (0)</summary>
+          <div id="disabled-agent-list" class="waiting-list"></div>
+        </details>
+      </aside>
+
+      <!-- Center Stage -->
+      <div class="workspace-col">
+        <nav id="workspace-tabs-bar" class="workspace-tabs-bar" aria-label="작업 공간 탭" hidden></nav>
+        <main id="single-stage" class="stage">
+        <header class="stage-head">
+          <div class="stage-identity">
+            <span id="active-agent-avatar" class="avatar-chip" aria-hidden="true">✦</span>
+            <div class="stage-identity-text">
+              <h2 id="active-agent-name">전체</h2>
+              <span id="active-agent-meta" class="stage-meta">에이전트 또는 Herdr 터미널을 선택하세요</span>
+            </div>
+          </div>
+
+          <div class="stage-actions">
+            <button type="button" id="btn-switch-account" class="btn btn-ghost btn-sm" title="이 터미널의 계정을 바꾸고 대화는 그대로 이어가기" hidden>계정 전환</button>
+            <button type="button" id="btn-stop-herdr" class="btn btn-danger-soft btn-sm" title="작업 중단 (Esc 1회 전송)" hidden>중단</button>
+            <button type="button" id="btn-view-terminal" class="btn btn-quiet btn-sm" hidden>터미널 보기</button>
+            <button type="button" id="btn-new-conv" class="btn btn-quiet btn-sm" hidden>새 대화</button>
+            <button type="button" id="btn-overview-mode" class="btn btn-quiet btn-sm" hidden>타임라인</button>
+            <button type="button" id="btn-stage-more" class="icon-btn" popovertarget="stage-more-menu" aria-label="더보기">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+                <circle cx="12" cy="5" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="12" cy="19" r="1.2"/>
+              </svg>
+            </button>
+            <ul id="stage-more-menu" popover class="popover-menu">
+              <li><button type="button" id="btn-health-check">상태 실사</button></li>
+              <li><button type="button" id="btn-edit-active">에이전트 편집</button></li>
+              <li><button type="button" id="btn-sync-git-menu">Git 동기화</button></li>
+            </ul>
+          </div>
+        </header>
+
+        <section id="herdr-steps-bar" class="steps-bar" aria-label="작업 단계 진행" hidden></section>
+
+        <div id="auth-banner" class="auth-banner" hidden>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+            <line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>
+          </svg>
+          <span><strong id="auth-banner-agent"></strong> 인증이 필요합니다. 터미널 또는 계정 설정을 확인한 뒤 더보기 → 상태 실사를 실행하세요.</span>
+        </div>
+
+        <section id="overview-wall" class="overview-wall scroller" aria-label="전체 실시간 관제 월" hidden></section>
+
+        <div id="chat-feed" class="chat-feed scroller" aria-live="polite">
+          <div id="chat-inner" class="chat-inner"></div>
+        </div>
+
+        <section id="herdr-question-card" class="question-card" aria-label="에이전트 선택 질문" hidden></section>
+
+        <footer class="composer-wrap">
+          <form id="composer-form" class="composer">
+            <div id="broadcast-bar" class="broadcast-bar" hidden></div>
+            <div id="attachment-strip" class="attachment-strip" hidden></div>
+
+            <div class="composer-main">
+              <textarea
+                id="prompt-input"
+                rows="1"
+                enterkeyhint="enter"
+                placeholder="지시나 질문 입력…"
+                aria-label="지시 입력"
+              ></textarea>
+              <input type="file" id="file-upload-input" multiple hidden>
+              <button type="button" id="btn-attach-file" class="icon-btn" aria-label="파일 첨부" title="이미지·MD·파일 첨부">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
+                </svg>
+              </button>
+              <button type="button" id="btn-slash-menu" class="icon-btn slash-menu-trigger" popovertarget="slash-cmd-popover" aria-label="터미널 명령" title="터미널 명령 (/usage, /model, /compact, /new)" aria-expanded="false" hidden>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M18 15l-6-6-6 6"/>
+                </svg>
+              </button>
+              <div id="slash-cmd-popover" popover="auto" class="popover-menu slash-cmd-popover">
+                <button type="button" id="btn-cmd-usage" class="slash-popover-item">
+                  <span class="slash-cmd-name">/usage</span>
+                  <span class="slash-cmd-desc">사용량·쿼터</span>
+                </button>
+                <button type="button" id="btn-cmd-model" class="slash-popover-item">
+                  <span class="slash-cmd-name">/model</span>
+                  <span class="slash-cmd-desc">모델 변경</span>
+                </button>
+                <button type="button" id="btn-cmd-efforts" class="slash-popover-item" hidden>
+                  <span class="slash-cmd-name">/efforts</span>
+                  <span class="slash-cmd-desc">추론 강도</span>
+                </button>
+                <button type="button" id="btn-cmd-compact" class="slash-popover-item">
+                  <span class="slash-cmd-name">/compact</span>
+                  <span class="slash-cmd-desc">대화 압축</span>
+                </button>
+                <button type="button" id="btn-cmd-new" class="slash-popover-item">
+                  <span class="slash-cmd-name">/new</span>
+                  <span class="slash-cmd-desc">새 대화</span>
+                </button>
+              </div>
+              <button type="submit" id="btn-send" class="send-circle-btn" aria-label="전송" title="전송 (Enter 두 번)">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M9 10l-5 5 5 5"/>
+                  <path d="M20 4v7a4 4 0 0 1-4 4H4"/>
+                </svg>
+              </button>
+            </div>
+          </form>
+        </footer>
+      </main>
+
+      <section id="multi-stage" class="multi-stage" data-layout="2" aria-label="PC 멀티 분할 화면" hidden></section>
+      </div>
+
+      <!-- Slide-over Drawer: Inbox, Wake Logs, Commits -->
+      <div id="drawer-backdrop" class="scrim" hidden></div>
+      <aside id="board-drawer" class="board-drawer" hidden aria-label="전달함 및 릴레이 기록">
+        <div class="drawer-head">
+          <div class="drawer-tabs" role="tablist">
+            <button type="button" class="drawer-tab is-active" data-right-tab="inbox">전달함</button>
+            <button type="button" class="drawer-tab" data-right-tab="files">파일</button>
+            <button type="button" class="drawer-tab" data-right-tab="wakes">초인종</button>
+            <button type="button" class="drawer-tab" data-right-tab="commits">커밋</button>
+          </div>
+          <div class="drawer-head-actions">
+            <button type="button" id="btn-sync-git" class="btn btn-quiet btn-sm">동기화</button>
+            <button type="button" id="btn-close-drawer" class="icon-btn" aria-label="서랍 닫기">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+                <path d="M18 6L6 18M6 6l12 12"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div id="right-inbox" class="drawer-body scroller">
+          <div class="filter-bar">
+            <button type="button" class="filter-chip is-active" data-inbox-filter="open">미처리 (<span id="count-open">0</span>)</button>
+            <button type="button" class="filter-chip" data-inbox-filter="all">전체 (<span id="count-all">0</span>)</button>
+          </div>
+          <div id="inbox-list" class="card-stack"></div>
+        </div>
+
+        <div id="right-files" class="drawer-body scroller" hidden>
+          <div id="file-roots-bar" class="filter-bar file-roots-bar"></div>
+          <div class="file-nav-bar">
+            <button type="button" id="btn-file-up" class="btn btn-quiet btn-sm" hidden>↑ 상위</button>
+            <span id="file-cur-path" class="file-cur-path">폴더 선택</span>
+            <button type="button" id="btn-drawer-upload" class="btn btn-quiet btn-sm">올리기</button>
+          </div>
+          <div id="file-browser-list" class="card-stack"></div>
+        </div>
+
+        <div id="right-wakes" class="drawer-body scroller" hidden>
+          <div id="wake-log-list" class="card-stack"></div>
+        </div>
+
+        <div id="right-commits" class="drawer-body scroller" hidden>
+          <div id="commit-list" class="card-stack"></div>
+        </div>
+      </aside>
+    </div>
+
+    <section id="cockpit-view" class="cockpit-view scroller" aria-label="현황판 쿼터 대시보드" hidden></section>
+  </div>
+
+  <!-- Native Modal 1: Add / Edit Agent -->
+  <dialog id="agent-dialog" closedby="any" aria-labelledby="agent-dialog-title">
+    <div class="dialog-head">
+      <h1 id="agent-dialog-title">에이전트 추가</h1>
+      <form method="dialog">
+        <button type="submit" value="cancel" class="icon-btn" aria-label="닫기">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+            <path d="M18 6L6 18M6 6l12 12"/>
+          </svg>
+        </button>
+      </form>
+    </div>
+    <form id="agent-form" class="dialog-body">
+      <div class="form-grid">
+        <label>
+          <span>ID (영문 소문자/숫자/-/_)</span>
+          <input type="text" id="f-id" required pattern="[a-z0-9][a-z0-9_-]{0,31}" placeholder="예: main-agent">
+        </label>
+        <label>
+          <span>표시 이름</span>
+          <input type="text" id="f-name" required placeholder="예: 메인 에이전트">
+        </label>
+        <label>
+          <span>드라이버</span>
+          <select id="f-driver">
+            <option value="local_agy">로컬 AGY / Herdr</option>
+            <option value="git_poll">Git 전달함 감시</option>
+          </select>
+        </label>
+        <label>
+          <span>기본 전송 방식</span>
+          <select id="f-default-mode">
+            <option value="direct">직접 실행</option>
+            <option value="git_only">Git 전달함</option>
+          </select>
+        </label>
+        <label>
+          <span>전달함 ID (inbox/to-?)</span>
+          <input type="text" id="f-inbox-id" placeholder="예: main-agent">
+        </label>
+        <label>
+          <span>채널 색상</span>
+          <input type="color" id="f-color" value="#8b5cf6">
+        </label>
+      </div>
+
+      <div id="agy-fields" class="driver-fields">
+        <label>
+          <span>Herdr 팬 매칭 (선택, 비우면 새 프로세스)</span>
+          <input type="text" id="f-herdr-match" placeholder="예: [my-agent]">
+        </label>
+        <label>
+          <span>작업 디렉토리 (cwd)</span>
+          <input type="text" id="f-cwd" value="" placeholder="예: /home/user/projects">
+        </label>
+        <label>
+          <span>모델 (비우면 기본값)</span>
+          <input type="text" id="f-model" placeholder="선택">
+        </label>
+      </div>
+
+      <label>
+        <span>설명</span>
+        <input type="text" id="f-desc" placeholder="역할이나 메모">
+      </label>
+
+      <label class="checkbox-inline">
+        <input type="checkbox" id="f-enabled" checked>
+        <span>활성화 (사이드바 포함)</span>
+      </label>
+
+      <div class="dialog-actions">
+        <button type="button" id="btn-delete-agent" class="btn btn-danger" hidden>삭제</button>
+        <div class="spacer"></div>
+        <button type="button" id="btn-cancel-agent" class="btn btn-quiet" autofocus>취소</button>
+        <button type="submit" class="btn btn-primary">저장</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Native Modal 2: Settings -->
+  <dialog id="settings-dialog" closedby="any" aria-labelledby="settings-dialog-title">
+    <div class="dialog-head">
+      <h1 id="settings-dialog-title">허브 · 알림 설정</h1>
+      <form method="dialog">
+        <button type="submit" value="cancel" class="icon-btn" aria-label="닫기">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+            <path d="M18 6L6 18M6 6l12 12"/>
+          </svg>
+        </button>
+      </form>
+    </div>
+    <form id="settings-form" class="dialog-body">
+      <div class="settings-quick-bar">
+        <button type="button" id="btn-toggle-drawer" class="btn btn-quiet btn-sm settings-drawer-btn">
+          <span>전달함 · 파일 · 로그 열기</span>
+          <span id="open-count-badge" class="pill-count">0</span>
+        </button>
+      </div>
+      <label>
+        <span>공유 Git 저장소 경로 (선택)</span>
+        <input type="text" id="s-repo" placeholder="비워두면 Git 전달함 비활성">
+      </label>
+      <label>
+        <span>원격 Git 감시 주기 (초, 무토큰 ls-remote)</span>
+        <input type="number" id="s-poll" min="3" max="300" required>
+      </label>
+      <label class="checkbox-inline">
+        <input type="checkbox" id="s-relay">
+        <span>자동 릴레이 알림 사용</span>
+      </label>
+      <label class="checkbox-inline">
+        <input type="checkbox" id="s-macos">
+        <span>macOS 기본 알림 사용</span>
+      </label>
+      <label>
+        <span>Discord Webhook URL (선택)</span>
+        <input type="url" id="s-discord" placeholder="https://discord.com/api/webhooks/...">
+      </label>
+      <label>
+        <span>Slack Webhook URL (선택)</span>
+        <input type="url" id="s-slack" placeholder="https://hooks.slack.com/services/...">
+      </label>
+      <div class="dialog-actions">
+        <div class="spacer"></div>
+        <button type="button" id="btn-cancel-settings" class="btn btn-quiet" autofocus>취소</button>
+        <button type="submit" class="btn btn-primary">저장</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Native Modal 3: File Viewer -->
+  <dialog id="file-dialog" class="dialog-wide" closedby="any" aria-labelledby="file-dialog-title">
+    <div class="dialog-head">
+      <h1 id="file-dialog-title">파일 보기</h1>
+      <div class="file-dialog-head-actions">
+        <button type="button" id="btn-file-raw-toggle" class="btn btn-quiet btn-sm" hidden>원문</button>
+        <a id="btn-file-download" class="btn btn-quiet btn-sm" download hidden>다운로드</a>
+        <a id="btn-file-open-raw" class="btn btn-quiet btn-sm" target="_blank" rel="noopener noreferrer" hidden>새 탭</a>
+        <form method="dialog">
+          <button type="submit" value="cancel" class="icon-btn" aria-label="닫기" autofocus>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+              <path d="M18 6L6 18M6 6l12 12"/>
+            </svg>
+          </button>
+        </form>
+      </div>
+    </div>
+    <div class="dialog-body">
+      <div id="file-dialog-meta" class="file-dialog-meta"></div>
+      <div id="file-dialog-md" class="msg-doc file-md-view scroller" hidden></div>
+      <div id="file-dialog-media" class="file-media-view" hidden></div>
+      <pre id="file-dialog-content" class="file-pre scroller" hidden></pre>
+    </div>
+  </dialog>
+
+  <!-- Native Modal 4: Herdr Terminal Screen & Keycaps -->
+  <dialog id="terminal-dialog" class="dialog-wide dialog-terminal" closedby="any" tabindex="-1" aria-labelledby="terminal-dialog-title">
+    <div class="dialog-head">
+      <h1 id="terminal-dialog-title">터미널 화면</h1>
+      <div class="file-dialog-head-actions">
+        <span id="term-live-badge" class="live-badge">LIVE</span>
+        <button type="button" id="btn-toggle-term-live" class="btn btn-quiet btn-sm">일시정지</button>
+        <form method="dialog">
+          <button type="submit" value="cancel" class="icon-btn" aria-label="닫기">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+              <path d="M18 6L6 18M6 6l12 12"/>
+            </svg>
+          </button>
+        </form>
+      </div>
+    </div>
+    <div class="dialog-body">
+      <pre id="terminal-screen-pre" class="file-pre terminal-pre scroller"></pre>
+      <form id="term-input-form" class="term-input-bar" autocomplete="off">
+        <input
+          type="text"
+          id="term-text-input"
+          class="term-text-input"
+          placeholder="터미널에 직접 입력… (Enter: 입력+전송 · Shift+Enter: 입력만)"
+          enterkeyhint="send"
+          autocomplete="off"
+          autocorrect="off"
+          autocapitalize="off"
+          spellcheck="false"
+        >
+        <button type="button" id="btn-term-type-only" class="btn btn-quiet btn-sm" title="Enter 없이 글자만 입력 (Shift+Enter)">입력</button>
+        <button type="submit" id="btn-term-send-text" class="btn btn-primary btn-sm" title="글자 입력 후 Enter 전송">전송 ↵</button>
+      </form>
+      <div class="dialog-actions">
+        <button type="button" class="kbd-btn term-key-btn" data-key="Up" aria-label="위 방향키">↑</button>
+        <button type="button" class="kbd-btn term-key-btn" data-key="Down" aria-label="아래 방향키">↓</button>
+        <button type="button" class="kbd-btn term-key-btn" data-key="Left" aria-label="왼쪽 방향키">←</button>
+        <button type="button" class="kbd-btn term-key-btn" data-key="Right" aria-label="오른쪽 방향키">→</button>
+        <button type="button" class="kbd-btn term-key-btn" data-key="Space">Space</button>
+        <button type="button" class="kbd-btn term-key-btn" data-key="Tab">Tab</button>
+        <button type="button" class="kbd-btn term-key-btn" data-key="Enter">Enter</button>
+        <button type="button" class="kbd-btn term-key-btn" data-key="Escape">Esc</button>
+        <button type="button" class="kbd-btn term-key-btn" data-key="y">y</button>
+        <button type="button" class="kbd-btn term-key-btn" data-key="n">n</button>
+        <div class="spacer"></div>
+        <button type="button" id="btn-refresh-terminal" class="btn btn-primary btn-sm">새로고침</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Native Modal 5: Relay Answer to Another Pane/Agent -->
+    <dialog id="account-switch-dialog" closedby="any" aria-labelledby="acc-switch-title">
+    <div class="dialog-head">
+      <h1 id="acc-switch-title">계정 전환 <small id="acc-switch-pane"></small></h1>
+      <form method="dialog">
+        <button type="submit" value="cancel" class="icon-btn" aria-label="닫기">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </form>
+    </div>
+    <div class="dialog-body">
+      <p class="relay-preview-meta">대화는 그대로 이어집니다. agy를 잠깐 종료했다가 새 계정으로 다시 띄워요.</p>
+      <div id="acc-switch-list" style="display:flex;flex-direction:column;gap:6px;max-height:50vh;overflow:auto"></div>
+      <p id="acc-switch-status" class="relay-preview-meta" style="min-height:1.4em"></p>
+    </div>
+  </dialog>
+  <dialog id="relay-dialog" closedby="any" aria-labelledby="relay-dialog-title">
+    <div class="dialog-head">
+      <h1 id="relay-dialog-title">다른 팬 · 에이전트로 전달</h1>
+      <form method="dialog">
+        <button type="submit" value="cancel" class="icon-btn" aria-label="닫기">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+            <path d="M18 6L6 18M6 6l12 12"/>
+          </svg>
+        </button>
+      </form>
+    </div>
+    <div class="dialog-body">
+      <div class="relay-preview-meta" id="relay-preview-meta"></div>
+      <pre id="relay-preview-text" class="relay-preview scroller"></pre>
+      <label>
+        <span>보낼 대상</span>
+        <select id="relay-target-select"></select>
+      </label>
+      <label>
+        <span>추가 지시 (선택)</span>
+        <input type="text" id="relay-note-input" placeholder="예: 위 내용 검토해줘">
+      </label>
+      <div class="dialog-actions">
+        <button type="button" id="btn-relay-cancel" class="btn btn-quiet">취소</button>
+        <div class="spacer"></div>
+        <button type="button" id="btn-relay-insert" class="btn btn-quiet">입력창에 넣기</button>
+        <button type="button" id="btn-relay-send" class="btn btn-primary">바로 전송</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Native Modal 6: OmO /efforts Picker -->
+  <dialog id="effort-dialog" closedby="any" aria-labelledby="effort-dialog-title">
+    <div class="dialog-head">
+      <h1 id="effort-dialog-title">추론 강도 (/efforts) 선택</h1>
+      <form method="dialog">
+        <button type="submit" value="cancel" class="icon-btn" aria-label="닫기">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+            <path d="M18 6L6 18M6 6l12 12"/>
+          </svg>
+        </button>
+      </form>
+    </div>
+    <div class="dialog-body">
+      <div id="effort-dialog-meta" class="effort-dialog-meta"></div>
+      <div id="effort-options-list" class="effort-options-list"></div>
+      <div class="dialog-actions">
+        <div class="spacer"></div>
+        <button type="button" id="btn-effort-cancel" class="btn btn-quiet">닫기</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script type="module" src="/static/app.js?v=portable-v1"></script>
+</body>
+</html>

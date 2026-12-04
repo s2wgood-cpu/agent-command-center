@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""flock-safe Obsidian Project Work Log CLI (v3.11+ Pure-Char Limit + Auto-Rotate)."""
+from __future__ import annotations
+import argparse
+import fcntl
+import os
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+KST = ZoneInfo("Asia/Seoul")
+
+
+def get_vault_paths(vault_override: str = "") -> tuple[Path, Path, Path, Path]:
+    raw = vault_override or os.environ.get("OBSIDIAN_VAULT_DIR") or str(Path.home() / "Obsidian" / "my-vault")
+    vault = Path(raw).expanduser().resolve()
+    work_log = vault / "작업-로그"
+    proj_log = work_log / "프로젝트"
+    arch_log = work_log / "아카이브"
+    return vault, work_log, proj_log, arch_log
+
+
+VAULT_DIR, WORK_LOG_DIR, PROJECT_LOG_DIR, ARCHIVE_LOG_DIR = get_vault_paths()
+
+FOOTER_PREFIX = "> 🔗 **상위 분류**:"
+LOG_TOP_MARKER = "<!-- LOG_TOP -->"
+ARCHIVE_TOP_MARKER = "<!-- ARCHIVE_TOP -->"
+
+MAX_BODY_CHARS = 1200          # URL/링크 제외 순수 글자수 상한
+MAX_BODY_LINES = 18            # 권장 4~8줄, 상한 18줄
+MAX_ACTIVE_ENTRIES = 8         # Auto-Rotate: LOG_TOP 아래 최신 8건 유지
+MAX_ACTIVE_ROTATE_BYTES = 18 * 1024  # Auto-Rotate: 활성 마스터 18KB 초과 시 최하단 자동 이관
+
+ENTRY_SEC_RE = re.compile(
+    r"^### .*?(?=\n### |\n+(?:---\s*\n+)+\s*> 🔗|\n+\s*> 🔗|\Z)",
+    re.DOTALL | re.MULTILINE,
+)
+
+HELP_EPILOG = """작성 규약 (v3.11+):
+  - 단건 상한: URL·링크 제외 순수 1,200자 / 18줄 (권장 4~8줄).
+  - 3요소 권장: 본문에 ① 변경 내역 ② 원인·함정(Gotcha, 재발 방지 1줄) ③ 검증 결과를 남기세요.
+  - Auto-Rotate: LOG_TOP 아래가 최신 8건 또는 전체 18KB를 넘으면 맨 아래 가장 오래된 회차부터
+                 자동으로 작업-로그/아카이브/<프로젝트>_이전기록.md 최상단에 무손실 이관됩니다.
+  - --demote: 최신 8건 안의 정면 상충·오류·중간 회차를 즉시 치울 때 사용합니다.
+
+사용 예시:
+  1) 3요소 본문 + 특정 1개 유효 상태만 안전 교체(타 항목 보존):
+     obsidian-log-append -m 샘플 -t "신규 기능 배포" --host "WSL2-PC" --account "claude" \\
+       --state-add '- **`web-hub` (`v1.0`)**: `port 8795` · pytest 100% 통과 · 배포 완료' \\
+       -b $'- 변경: 신규 기능 구현 및 상태 스냅샷 갱신\\n- 원인·함정(Gotcha): WSL2 경로는 /mnt/c/... 사용 필요\\n- 검증: pytest 100% 통과 + vault_auditor 100% HEALTHY'
+     * 참고: '--state-add'는 매칭된 항목 줄 전체를 교체하며 백틱(`)은 작은따옴표('...')로 감싸세요.
+
+  2) 최신 8건 내 정면 상충 회차만 즉시 _이전기록.md로 밀어내기 (고유 부분문자열 사용):
+     obsidian-log-append -m 샘플 -t "감사기 v2.5" --host "WSL2-PC" --account "agy" \\
+       --demote "감사기 v2.4" -b $'- 변경: v2.5 전환\\n- 함정(Gotcha): Path.stem 확장자 처리 주의\\n- 검증: 100% HEALTHY'
+"""
+
+
+def strip_links_for_char_count(text: str) -> str:
+    """Exclude Markdown URLs, Obsidian wiki-link paths, and bare URLs when counting pure chars."""
+    s = re.sub(
+        r"\[([^\]]*)\]\((?:https?://|file://|mailto:|/(?:Users|Volumes|home|var|tmp|opt|etc)/)[^)]+\)",
+        r"\1",
+        text,
+    )
+    s = re.sub(r"\[\[[^\]|]+\|([^\]]+)\]\]", r"\1", s)
+    s = re.sub(r"\[\[(?:[^\]/]+/)*([^\]]+)\]\]", r"\1", s)
+    s = re.sub(r"(?:https?://|file://)\S+", "", s)
+    return s.strip()
+
+
+def count_pure_body_chars(text: str) -> int:
+    return len(strip_links_for_char_count(text))
+
+
+def resolve_master(target: str) -> Path:
+    p = Path(target).expanduser()
+    if p.exists() and p.is_file():
+        return p
+    cand = PROJECT_LOG_DIR / (target if target.endswith(".md") else f"{target}.md")
+    if cand.exists() and cand.is_file():
+        return cand
+    matches = sorted(PROJECT_LOG_DIR.glob(f"*{target}*.md"))
+    if len(matches) == 1:
+        return matches[0]
+    available = [m.name for m in sorted(PROJECT_LOG_DIR.glob("*.md"))]
+    raise FileNotFoundError(
+        f"대상 프로젝트 로그를 특정할 수 없습니다: {target} "
+        f"(매칭: {[m.name for m in matches]}, 전체: {available})"
+    )
+
+
+def ensure_archive_file(master: Path) -> Path:
+    ARCHIVE_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    arch = ARCHIVE_LOG_DIR / f"{master.stem}_이전기록.md"
+    if not arch.exists():
+        today = datetime.now(KST).strftime("%Y-%m-%d")
+        init_txt = (
+            "---\n"
+            f'title: "{master.stem} — 전 버전 · 이전 기록 아카이브"\n'
+            "type: work-log-archive\n"
+            "status: archived\n"
+            f"updated: {today}\n"
+            "---\n\n"
+            f"# 📜 {master.stem} — 전 버전 · 이전 기록 아카이브\n\n"
+            f"> **활성 최신 정본**: [[작업-로그/프로젝트/{master.stem}|📄 {master.stem} (현행 최신본)]]  \n"
+            "> **보관 내역**: 상충·대체(`--demote`)되거나 Auto-Rotate(최신 8건/18KB 초과)로 이관된 이전 버전 및 상세 원문(최신순 `Top-Down`).\n\n"
+            "---\n\n"
+            f"{ARCHIVE_TOP_MARKER}\n\n"
+            "---\n"
+            f"> 🔗 **현행 정본 복귀**: [[작업-로그/프로젝트/{master.stem}]] | [[작업-로그/00_작업로그_종합_인덱스]]\n"
+        )
+        arch.write_text(init_txt, encoding="utf-8")
+    return arch
+
+
+def insert_below_marker_or_top(content: str, block: str, marker: str) -> str:
+    mm = re.search(rf"^{re.escape(marker)}[ \t]*$", content, re.MULTILINE)
+    if mm:
+        idx = mm.end()
+        before = content[:idx]
+        after = content[idx:].lstrip("\n")
+        return f"{before}\n\n{block}\n\n{after}" if after else f"{before}\n\n{block}\n"
+
+    m = re.search(r"^### ", content, re.MULTILINE)
+    if m:
+        idx = m.start()
+        before = content[:idx].rstrip()
+        after = content[idx:]
+        return f"{before}\n\n{block}\n\n{after}"
+
+    fidx = content.rfind(FOOTER_PREFIX)
+    if fidx != -1:
+        before = content[:fidx].rstrip()
+        footer = content[fidx:].rstrip()
+        return f"{before}\n\n{block}\n\n{footer}\n"
+    return f"{content.rstrip()}\n\n{block}\n"
+
+
+def touch_yaml_updated(content: str, today_iso: str) -> str:
+    fm = re.match(r"^(---\s*\n)(.*?)(\n---\s*\n)", content, re.DOTALL)
+    if not fm:
+        return content
+    head, inner, tail = fm.groups()
+    if re.search(r"^updated:\s*.*$", inner, re.MULTILINE):
+        new_inner = re.sub(r"^updated:\s*.*$", f"updated: {today_iso}", inner, count=1, flags=re.MULTILINE)
+    else:
+        new_inner = inner.rstrip() + f"\nupdated: {today_iso}"
+    return head + new_inner + tail + content[fm.end():]
+
+
+def _extract_bullet_key(line: str) -> str:
+    m = re.match(r"^\s*-\s+\*\*(.+?)\*\*\s*:", line)
+    return m.group(1).strip() if m else ""
+
+
+def _canonical_state_key(key: str) -> str:
+    s = key.replace("`", "").strip()
+    while True:
+        nxt = re.sub(r"\s*\([^)]*\)\s*$", "", s).strip()
+        if nxt == s:
+            break
+        s = nxt
+    s = re.sub(r"\bv\d+(?:\.\d+)*\+?", "", s, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", s).strip().casefold()
+
+
+def update_state_block(content: str, new_state: str) -> str:
+    clean_state = new_state.strip()
+    if not clean_state:
+        return content
+    m = re.search(
+        r"(^## 📌 현재 유효 상태[^\n]*\n)(.*?)(?=\n---|\n<!-- LOG_TOP -->[ \t]*$|\n### )",
+        content,
+        re.DOTALL | re.MULTILINE,
+    )
+    if m:
+        return content[:m.start()] + m.group(1) + clean_state + "\n" + content[m.end():]
+    return content
+
+
+def upsert_state_lines(content: str, additions: list[str]) -> str:
+    if not additions:
+        return content
+    m = re.search(
+        r"(^## 📌 현재 유효 상태[^\n]*\n)(.*?)(?=\n---|\n<!-- LOG_TOP -->[ \t]*$|\n### )",
+        content,
+        re.DOTALL | re.MULTILINE,
+    )
+    if not m:
+        return content
+
+    existing_lines = [ln for ln in m.group(2).strip().splitlines() if ln.strip()]
+    for raw_add in additions:
+        for add_ln in raw_add.strip().splitlines():
+            line = add_ln.strip()
+            if not line:
+                continue
+            if not line.startswith("- "):
+                line = f"- {line}"
+            key = _extract_bullet_key(line)
+            replaced = False
+            if key:
+                exact_idx = [i for i, cur in enumerate(existing_lines) if _extract_bullet_key(cur) == key]
+                if exact_idx:
+                    existing_lines[exact_idx[0]] = line
+                    replaced = True
+                else:
+                    canon = _canonical_state_key(key)
+                    if canon:
+                        canon_idx = [
+                            i for i, cur in enumerate(existing_lines)
+                            if _canonical_state_key(_extract_bullet_key(cur)) == canon
+                        ]
+                        if len(canon_idx) == 1:
+                            existing_lines[canon_idx[0]] = line
+                            replaced = True
+            if not replaced:
+                if line in existing_lines:
+                    continue
+                existing_lines.append(line)
+
+    merged_body = "\n".join(existing_lines) + "\n"
+    return content[:m.start()] + m.group(1) + merged_body + content[m.end():]
+
+
+def _split_at_log_top(content: str) -> tuple[str, str]:
+    mm = re.search(rf"^{re.escape(LOG_TOP_MARKER)}[ \t]*$", content, re.MULTILINE)
+    if mm:
+        return content[:mm.end()], content[mm.end():]
+    return "", content
+
+
+def _archive_blocks(master: Path, blocks_newest_first: list[str], today_iso: str) -> int:
+    if not blocks_newest_first:
+        return 0
+    arch = ensure_archive_file(master)
+    with open(arch, "r+", encoding="utf-8") as af:
+        fcntl.flock(af.fileno(), fcntl.LOCK_EX)
+        try:
+            atxt = af.read()
+            payload = "\n\n".join(blocks_newest_first)
+            atxt = insert_below_marker_or_top(atxt, payload, ARCHIVE_TOP_MARKER)
+            atxt = touch_yaml_updated(atxt, today_iso)
+            af.seek(0)
+            af.write(atxt)
+            af.truncate()
+            af.flush()
+        finally:
+            fcntl.flock(af.fileno(), fcntl.LOCK_UN)
+    return len(blocks_newest_first)
+
+
+def demote_matching_entries(content: str, master: Path, patterns: list[str], today_iso: str) -> tuple[str, int]:
+    if not patterns:
+        return content, 0
+    head, tail = _split_at_log_top(content)
+    kept_parts = []
+    demoted = []
+    last = 0
+    for m in ENTRY_SEC_RE.finditer(tail):
+        block = m.group(0).strip()
+        heading = block.splitlines()[0]
+        if any(pat in heading for pat in patterns):
+            demoted.append(block)
+            kept_parts.append(tail[last:m.start()])
+            last = m.end()
+        else:
+            kept_parts.append(tail[last:m.end()])
+            last = m.end()
+    kept_parts.append(tail[last:])
+    new_tail = re.sub(r"\n{3,}", "\n\n", "".join(kept_parts))
+    cnt = _archive_blocks(master, demoted, today_iso)
+    return head + new_tail, cnt
+
+
+def auto_rotate_excess_entries(content: str, master: Path, today_iso: str) -> tuple[str, int]:
+    """Pop oldest bottom entries below LOG_TOP until count <= 8 and total bytes <= 18KB (keep >=1 newest)."""
+    head, tail = _split_at_log_top(content)
+    popped_from_tail: list[str] = []
+    while True:
+        matches = list(ENTRY_SEC_RE.finditer(tail))
+        total_bytes = len((head + tail).encode("utf-8"))
+        if len(matches) <= 1:
+            break
+        if len(matches) <= MAX_ACTIVE_ENTRIES and total_bytes <= MAX_ACTIVE_ROTATE_BYTES:
+            break
+        oldest = matches[-1]
+        popped_from_tail.append(oldest.group(0).strip())
+        tail = re.sub(r"\n{3,}", "\n\n", tail[:oldest.start()] + tail[oldest.end():])
+
+    if not popped_from_tail:
+        return content, 0
+
+    ordered_newest_first = list(reversed(popped_from_tail))
+    cnt = _archive_blocks(master, ordered_newest_first, today_iso)
+    return head + tail, cnt
+
+
+def prepend_entry(
+    master: Path,
+    title: str,
+    host: str,
+    account: str,
+    body: str,
+    timestamp: str = "",
+    state: str = "",
+    state_add: list[str] | None = None,
+    demote_patterns: list[str] | None = None,
+) -> tuple[Path, int, int]:
+    now_kst = datetime.now(KST)
+    ts = timestamp or now_kst.strftime("%Y-%m-%d %H:%M")
+    today_iso = ts[:10] if re.match(r"^\d{4}-\d{2}-\d{2}", ts) else now_kst.strftime("%Y-%m-%d")
+
+    entry_lines = [
+        f"### {ts} - {title.strip()}",
+        f"- **[작업 PC (Host)]**: {host.strip()} / **[사용 계정]**: {account.strip()}",
+        body.strip(),
+    ]
+    entry = "\n".join(line for line in entry_lines if line)
+
+    demoted_count = 0
+    rotated_count = 0
+    with open(master, "r+", encoding="utf-8") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try:
+            content = f.read()
+            if demote_patterns:
+                content, demoted_count = demote_matching_entries(content, master, demote_patterns, today_iso)
+            if state:
+                content = update_state_block(content, state)
+            elif state_add:
+                content = upsert_state_lines(content, state_add)
+            new_content = insert_below_marker_or_top(content, entry, LOG_TOP_MARKER)
+            new_content = touch_yaml_updated(new_content, today_iso)
+            new_content, rotated_count = auto_rotate_excess_entries(new_content, master, today_iso)
+            f.seek(0)
+            f.write(new_content)
+            f.truncate()
+            f.flush()
+        finally:
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    return master, demoted_count, rotated_count
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="flock-safe Obsidian Project Work Log CLI (v3.11+ Pure-Char + Auto-Rotate)",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=HELP_EPILOG,
+    )
+    parser.add_argument("-m", "--master", required=True, help="프로젝트 파일명/경로 또는 00_작업로그_종합_인덱스 고유 키워드")
+    parser.add_argument("-t", "--title", required=True, help="작업 제목 (### YYYY-MM-DD HH:MM - 제목)")
+    parser.add_argument("--host", required=True, help="작업 PC 호스트명 (예: My-PC)")
+    parser.add_argument("--account", required=True, help="사용 계정/에이전트명 (예: user@example.com (Claude Code))")
+    parser.add_argument("--vault", default="", help="옵시디언 볼트 경로 (기본 OBSIDIAN_VAULT_DIR 또는 ~/Obsidian/my-vault)")
+    parser.add_argument("-b", "--body", default="", help="본문 마크다운 (미지정 시 stdin; 권장 4~8줄 / 상한 URL·링크 제외 순수 1200자·18줄; 3요소[변경/원인·함정(Gotcha)/검증] 권장)")
+    state_grp = parser.add_mutually_exclusive_group()
+    state_grp.add_argument("--state", default="", help="[주의: 전체 치환] '## 📌 현재 유효 상태' 블록 전체 교체 시 사용")
+    state_grp.add_argument("--state-add", action="append", default=[], help="[권장: 부분 갱신] 타 항목 보존 + 해당 '- **항목**: 값' 1줄 교체/추가(반복 가능; 백틱/(괄호) 무시 매칭; '...' 권장)")
+    parser.add_argument("--demote", action="append", default=[], help="최신 8건 내 정면 상충·오류 ### 제목의 고유 부분문자열 키워드 (즉시 _이전기록.md 최상단 이관)")
+    parser.add_argument("--ts", default="", help="타임스탬프 (형식: YYYY-MM-DD HH:MM, 기본 현재 KST)")
+    parser.add_argument("--force", action="store_true", help="본문 분량 가드(순수 1200자 / 18줄) 예외 허용")
+    args = parser.parse_args()
+
+    global VAULT_DIR, WORK_LOG_DIR, PROJECT_LOG_DIR, ARCHIVE_LOG_DIR
+    VAULT_DIR, WORK_LOG_DIR, PROJECT_LOG_DIR, ARCHIVE_LOG_DIR = get_vault_paths(args.vault)
+
+    body = args.body
+    if not body and not sys.stdin.isatty():
+        body = sys.stdin.read()
+    if not body.strip():
+        sys.stderr.write("오류: 본문(--body 또는 stdin)이 비어 있습니다.\n")
+        sys.exit(1)
+
+    pure_chars = count_pure_body_chars(body)
+    body_lines = len(body.strip().splitlines())
+    if not args.force and (pure_chars > MAX_BODY_CHARS or body_lines > MAX_BODY_LINES):
+        sys.stderr.write(
+            f"규칙 v3.11+ 위반: 단건 본문이 너무 깁니다 (URL·링크 제외 순수 {pure_chars}자 / {body_lines}줄 > 상한 {MAX_BODY_CHARS}자 / {MAX_BODY_LINES}줄).\n"
+            "권장 4~8줄의 3요소(변경 내역 · 원인/함정[Gotcha] · 검증 결과)로 압축하고, 상충 회차는 --demote로 이관하세요.\n"
+        )
+        sys.exit(2)
+
+    master = resolve_master(args.master)
+    _, demoted_cnt, rotated_cnt = prepend_entry(
+        master,
+        args.title,
+        args.host,
+        args.account,
+        body,
+        timestamp=args.ts,
+        state=args.state,
+        state_add=args.state_add,
+        demote_patterns=args.demote,
+    )
+    notes = []
+    if demoted_cnt:
+        notes.append(f"--demote {demoted_cnt}건")
+    if rotated_cnt:
+        notes.append(f"Auto-Rotate {rotated_cnt}건")
+    suffix = f" ({' · '.join(notes)} _이전기록.md 이관)" if notes else ""
+    print(f"[OK] prepended (Newest-First) to {master}{suffix}")
+
+
+if __name__ == "__main__":
+    main()
