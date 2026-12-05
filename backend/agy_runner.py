@@ -11,11 +11,13 @@ import os
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import time
 from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from urllib.parse import unquote, urlparse
 
 def _default_herdr_socket() -> str:
     if os.name == "nt":
@@ -1656,6 +1658,12 @@ def _fetch_herdr_scope_panes(
     remote_latest: tuple[str, float] | None = None
     remote_account_email: str | None = None
     local_account_email: str | None = None
+    local_candidates: list[dict[str, Any]] | None = None
+    used_local_sessions: set[str] = {
+        str((ag.get("agent_session") or {}).get("value") or "").strip()
+        for ag in raw_items
+        if isinstance(ag.get("agent_session"), dict) and (ag.get("agent_session") or {}).get("value")
+    }
 
     for ag in raw_items:
         sess = ag.get("agent_session") or {}
@@ -1679,6 +1687,19 @@ def _fetch_herdr_scope_panes(
         last_activity_at = 0.0
         raw_agent_status = "shell" if agent_kind == "shell" else ag.get("agent_status", "idle")
         is_turn_active = raw_agent_status not in {"idle", "done", "shell"}
+        if not machine and agent_kind == "agy" and not session_id:
+            if local_candidates is None:
+                local_candidates = _load_local_agy_session_candidates(base_brain)
+            matched_sid, matched_title = _match_local_agy_session(
+                local_candidates,
+                used_local_sessions,
+                cwd=str(ag.get("cwd") or ""),
+                is_active=is_turn_active,
+            )
+            if matched_sid:
+                session_id = matched_sid
+                if not task_title and matched_title:
+                    task_title = matched_title
         pending_question: dict[str, Any] | None = None
         task_steps: dict[str, Any] | None = None
         pane_account = ""
@@ -1794,6 +1815,98 @@ def _fetch_herdr_scope_panes(
             }
         )
     return out
+
+
+def _normalize_fs_path(raw_path: str) -> str:
+    s = str(raw_path or "").strip()
+    if not s:
+        return ""
+    if s.lower().startswith("file://"):
+        parsed = urlparse(s)
+        path_part = unquote(parsed.path or "")
+        if os.name == "nt" and len(path_part) >= 3 and path_part[0] == "/" and path_part[2] == ":":
+            path_part = path_part[1:]
+        s = path_part
+    try:
+        return os.path.normcase(os.path.normpath(s))
+    except Exception:
+        return s.lower()
+
+
+def _load_local_agy_session_candidates(brain_dir: Path) -> list[dict[str, Any]]:
+    """Return recent local `agy` sessions from `conversation_summaries.db` keyed with normalized workspaces."""
+    db_path = brain_dir.parent / "conversation_summaries.db"
+    if not db_path.exists():
+        return []
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            rows = conn.execute(
+                """
+                SELECT conversation_id, workspace_uris, status, last_modified_time, title
+                FROM conversation_summaries
+                WHERE step_count > 0 AND COALESCE(killed, 0) = 0
+                ORDER BY last_modified_time DESC
+                LIMIT 40
+                """
+            ).fetchall()
+        finally:
+            conn.close()
+    except Exception:
+        return []
+
+    out: list[dict[str, Any]] = []
+    for cid, raw_uris, status, _, title in rows:
+        cid_str = str(cid or "").strip()
+        if not cid_str:
+            continue
+        tp = brain_dir / cid_str / ".system_generated" / "logs" / "transcript.jsonl"
+        if not tp.exists():
+            continue
+        workspaces: set[str] = set()
+        try:
+            uri_list = json.loads(raw_uris) if isinstance(raw_uris, str) and raw_uris.strip() else []
+        except Exception:
+            uri_list = []
+        if isinstance(uri_list, list):
+            for u in uri_list:
+                norm = _normalize_fs_path(str(u or ""))
+                if norm:
+                    workspaces.add(norm)
+        out.append(
+            {
+                "conversation_id": cid_str,
+                "workspaces": workspaces,
+                "running": str(status or "") == "CASCADE_RUN_STATUS_RUNNING",
+                "title": str(title or "").strip(),
+            }
+        )
+    return out
+
+
+def _match_local_agy_session(
+    candidates: list[dict[str, Any]],
+    used_ids: set[str],
+    *,
+    cwd: str,
+    is_active: bool,
+) -> tuple[str, str]:
+    norm_cwd = _normalize_fs_path(cwd)
+    if not norm_cwd or not candidates:
+        return "", ""
+
+    available = [c for c in candidates if c["conversation_id"] not in used_ids and norm_cwd in c["workspaces"]]
+    if not available:
+        return "", ""
+
+    for c in available:
+        if c["running"] == is_active:
+            used_ids.add(c["conversation_id"])
+            return c["conversation_id"], c["title"]
+
+    picked = available[0]
+    used_ids.add(picked["conversation_id"])
+    return picked["conversation_id"], picked["title"]
 
 
 def list_herdr_agents(
