@@ -798,7 +798,7 @@ body.is-kbd-open .steps-list {
 .chat-inner {
   width: 100%;
   min-width: 0;
-  max-width: 760px;
+  max-width: 100%;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
@@ -867,20 +867,20 @@ body.is-kbd-open .steps-list {
 .msg-row.is-user {
   align-self: flex-end;
   align-items: flex-end;
-  max-width: min(62ch, 88%);
+  max-width: 85%;
 }
 
 .msg-row.is-agent {
   align-self: flex-start;
   align-items: flex-start;
   width: 100%;
-  max-width: min(68ch, 100%);
+  max-width: 100%;
 }
 
 .msg-row.is-system {
   align-self: center;
   align-items: center;
-  max-width: min(64ch, 100%);
+  max-width: 100%;
 }
 
 .msg-header {
@@ -1256,7 +1256,7 @@ body.is-kbd-open .steps-list {
 .composer {
   width: 100%;
   min-width: 0;
-  max-width: 760px;
+  max-width: 100%;
   margin: 0 auto;
   background: var(--surface);
   border: 1px solid var(--border);
@@ -3927,6 +3927,12 @@ body.is-kbd-open .composer-wrap {
 .split-pane .msg-doc {
   font-size: 13.5px;
   line-height: 1.55;
+  padding-left: 10px;
+}
+
+.split-pane .msg-row.is-agent,
+.split-pane .msg-row.is-system {
+  max-width: 100%;
 }
 
 .split-pane .msg-row.is-user {
