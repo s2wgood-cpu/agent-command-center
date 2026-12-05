@@ -1315,26 +1315,45 @@ def extract_terminal_approval_prompt(screen_text: str, pane_id: str = "") -> dic
         return None
 
     idx = len(lines) - 1
-    bottom_limit = max(0, len(lines) - 32)
+    bottom_limit = max(0, len(lines) - 42)
     while idx >= bottom_limit and _is_approval_footer_chrome(lines[idx]):
         idx -= 1
     if idx < bottom_limit:
         return None
 
     matched_rev: list[tuple[int, str, bool]] = []
+    cont_lines: list[str] = []
     scan = idx
     while scan >= bottom_limit:
         raw = lines[scan]
-        if not raw.strip():
+        st = raw.strip()
+        if not st:
             if matched_rev:
                 break
             scan -= 1
             continue
         m = _APPROVAL_OPT_RE.match(raw)
-        if not m:
-            break
-        matched_rev.append((int(m.group("num")), m.group("label").strip(), bool(m.group("cur"))))
-        scan -= 1
+        if m:
+            num = int(m.group("num"))
+            label = m.group("label").strip()
+            if cont_lines:
+                label = " ".join([label, *reversed(cont_lines)]).strip()
+                cont_lines.clear()
+            matched_rev.append((num, label, bool(m.group("cur"))))
+            scan -= 1
+            if num == 1:
+                break
+            continue
+        if (
+            matched_rev
+            and len(cont_lines) < 3
+            and not _APPROVAL_RULE_RE.match(st)
+            and not st.endswith("?")
+        ):
+            cont_lines.append(st)
+            scan -= 1
+            continue
+        break
 
     if not (2 <= len(matched_rev) <= 8):
         return None
