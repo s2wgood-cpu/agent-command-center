@@ -588,6 +588,11 @@ def load_cockpit_state(
             if local_email and cached_agy.get("email", "").lower() != local_email:
                 cached_agy = None
         if cached_agy:
+            em_low = str(cached_agy.get("email") or "").strip().lower()
+            if em_low:
+                cockpit_emails.add(em_low)
+                cached_agy["flow"] = flow_map.get(em_low)
+                cached_agy["flow_music"] = flow_music_map.get(em_low)
             accounts = [cached_agy]
             current_account_id = str(cached_agy.get("id") or "")
             cockpit_version = "agy-cli"

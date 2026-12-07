@@ -1,4 +1,4 @@
-const CACHE_NAME = "acc-shell-v1";
+const CACHE_NAME = "acc-shell-v3";
 
 self.addEventListener("install", (event) => {
   event.waitUntil(self.skipWaiting());

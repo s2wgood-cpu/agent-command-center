@@ -1,0 +1,1 @@
+powershell -NoProfile -ExecutionPolicy Bypass -File F:\agent-command-center\scripts\restore-herdr-projects.ps1

@@ -7,6 +7,9 @@ import ipaddress
 import json
 import logging
 import os
+import shutil
+import subprocess
+import sys
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -52,6 +55,8 @@ from .agy_runner import (
 )
 from .cockpit_service import (
     AGY_QUOTA_CACHE_TTL_SEC,
+    FLOW_MUSIC_SCAN_SCRIPT,
+    FLOW_SCAN_SCRIPT,
     load_cockpit_state,
     parse_agy_usage_text,
     save_agy_quota_cache,
@@ -835,7 +840,7 @@ def create_app(
         idx = frontend_dir / "index.html"
         if not idx.exists():
             raise HTTPException(status_code=404, detail="Frontend missing")
-        return FileResponse(str(idx))
+        return FileResponse(str(idx), headers={"Cache-Control": "no-cache"})
 
     @app.get("/manifest.webmanifest")
     async def pwa_manifest():
@@ -1593,6 +1598,45 @@ def create_app(
                                         data = await asyncio.to_thread(load_cockpit_state)
                         except Exception as exc:
                             log.warning("Local agy /usage refresh failed: %s", exc)
+        if refresh:
+            scan_scripts = [p for p in (FLOW_SCAN_SCRIPT, FLOW_MUSIC_SCAN_SCRIPT) if p.exists()]
+            if scan_scripts:
+                try:
+                    venv_dirs = {
+                        Path(sys.executable).parent,
+                        Path(sys.executable).resolve().parent,
+                    }
+                    clean_path = os.pathsep.join(
+                        d for d in os.environ.get("PATH", "").split(os.pathsep) if d and Path(d) not in venv_dirs
+                    )
+                    py_bin = (
+                        os.environ.get("FLOW_SCAN_PYTHON", "").strip()
+                        or shutil.which("python", path=clean_path)
+                        or shutil.which("py", path=clean_path)
+                        or sys.executable
+                    )
+                    updated_any = False
+                    for script_path in scan_scripts:
+                        proc = await asyncio.to_thread(
+                            subprocess.run,
+                            [py_bin, str(script_path)],
+                            capture_output=True,
+                            text=True,
+                            timeout=20,
+                        )
+                        if proc.returncode == 0:
+                            updated_any = True
+                        else:
+                            log.warning(
+                                "Credit scan failed (%s, rc=%s): %s",
+                                script_path.name,
+                                proc.returncode,
+                                (proc.stderr or "").strip(),
+                            )
+                    if updated_any:
+                        data = await asyncio.to_thread(load_cockpit_state)
+                except Exception as exc:
+                    log.warning("Credit scan failed: %s", exc)
         return {**data, "flow_scanning": False}
 
     @app.get("/api/novel/status")

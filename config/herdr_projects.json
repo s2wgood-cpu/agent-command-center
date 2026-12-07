@@ -1,0 +1,30 @@
+[
+  {
+    "label": "fantasy-novel",
+    "tab_label": "소설 집필",
+    "pane_label": "",
+    "cwd": "F:\\fantasy-novel",
+    "launch_agy": true
+  },
+  {
+    "label": "antigravity-work",
+    "tab_label": "",
+    "pane_label": "",
+    "cwd": "F:\\antigravity-work",
+    "launch_agy": true
+  },
+  {
+    "label": "Flow Music",
+    "tab_label": "플로우 뮤직",
+    "pane_label": "Flow Music",
+    "cwd": "F:\\flow-music",
+    "launch_agy": true
+  },
+  {
+    "label": "agent-command-center",
+    "tab_label": "지휘실",
+    "pane_label": "agent-command-center",
+    "cwd": "F:\\agent-command-center",
+    "launch_agy": true
+  }
+]

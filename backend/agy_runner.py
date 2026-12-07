@@ -1610,6 +1610,24 @@ def _fetch_herdr_scope_panes(
     env = _herdr_env()
     timeout_sec = 8 if machine else 6
     tab_meta: dict[str, tuple[int, str]] = {}
+    ws_meta: dict[str, str] = {}
+    try:
+        proc_ws = subprocess.run(
+            [HERDR_BIN, *_herdr_cmd_args(machine, ["workspace", "list"])],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=timeout_sec,
+        )
+        if proc_ws.returncode == 0 and proc_ws.stdout.strip():
+            wdata = json.loads(proc_ws.stdout)
+            for w in (wdata.get("result") or {}).get("workspaces") or []:
+                wid = str(w.get("workspace_id") or "")
+                wlabel = str(w.get("label") or "").strip()
+                if wid and wlabel:
+                    ws_meta[wid] = wlabel
+    except Exception:
+        pass
     try:
         proc_tabs = subprocess.run(
             [HERDR_BIN, *_herdr_cmd_args(machine, ["tab", "list"])],
@@ -1683,6 +1701,17 @@ def _fetch_herdr_scope_panes(
         pane_id = f"{machine}@{raw_pane_id}" if machine else raw_pane_id
         tab_id = f"{machine}@{raw_tab_id}" if machine and raw_tab_id else raw_tab_id
         tab_label = f"{machine} · {tlabel}" if machine else tlabel
+        pane_label = str(ag.get("label") or "").strip()
+        workspace_label = ws_meta.get(str(ag.get("workspace_id") or ""), "")
+        cwd_str = str(ag.get("cwd") or "").strip()
+        cwd_leaf = Path(cwd_str.rstrip("/\\")).name if cwd_str else ""
+        non_generic_title = (
+            ""
+            if re.match(r"^(?:windows\s+powershell|powershell|cmd(?:\.exe)?)(?:\s+[\d.]+)?$", raw_title.strip(), re.IGNORECASE)
+            else raw_title.strip()
+        )
+        meaningful_tab = "" if (not tlabel or tlabel.isdigit() or tlabel == raw_tab_id) else tlabel
+        terminal_name = pane_label or workspace_label or meaningful_tab or cwd_leaf or non_generic_title or raw_pane_id
 
         last_activity_at = 0.0
         raw_agent_status = "shell" if agent_kind == "shell" else ag.get("agent_status", "idle")
@@ -1790,6 +1819,9 @@ def _fetch_herdr_scope_panes(
                 "agent": agent_kind,
                 "agent_status": agent_status,
                 "title": raw_title,
+                "terminal_name": terminal_name,
+                "pane_label": pane_label,
+                "workspace_label": workspace_label,
                 "task_title": task_title,
                 "account": pane_account,
                 "account_email": pane_account_email,

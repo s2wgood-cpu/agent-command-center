@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet("fg", "daemon", "stop", "status")]
+    [ValidateSet("fg", "daemon", "service", "stop", "status")]
     [string]$Mode = "fg"
 )
 
@@ -116,10 +116,49 @@ if ($Mode -eq "stop") {
     exit 0
 }
 
+function Ensure-HerdrAndProjects {
+    $herdrCmd = Get-Command herdr -ErrorAction SilentlyContinue
+    if (-not $herdrCmd) {
+        Write-Warning "herdr CLI not found; skipping Herdr startup."
+        return
+    }
+    $statusOut = (& $herdrCmd.Source status server 2>$null | Out-String)
+    if ($statusOut -notmatch 'status:\s*running') {
+        Write-Host "Starting headless herdr server..."
+        $herdrLauncher = @'
+import subprocess, sys
+flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+subprocess.Popen(
+    [sys.argv[1], "server"],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    close_fds=True,
+    creationflags=flags,
+)
+'@
+        $herdrLauncher | & $PythonBin - $herdrCmd.Source
+        for ($i = 0; $i -lt 20; $i++) {
+            Start-Sleep -Milliseconds 500
+            $checkOut = (& $herdrCmd.Source status server 2>$null | Out-String)
+            if ($checkOut -match 'status:\s*running') { break }
+        }
+    }
+    $restoreScript = Join-Path $Dir "scripts\restore-herdr-projects.ps1"
+    if (Test-Path -LiteralPath $restoreScript) {
+        try {
+            & $restoreScript
+        } catch {
+            Write-Warning "restore-herdr-projects.ps1 failed: $_"
+        }
+    }
+}
+
 Stop-ExistingHub
+Ensure-HerdrAndProjects
 $TsIp = Get-TailscaleIp
 
-if ($Mode -eq "daemon") {
+if ($Mode -eq "service") {
     $proc = Start-Process -FilePath $PythonBin `
         -ArgumentList @("-m", "uvicorn", "backend.server:app", "--host", "0.0.0.0", "--port", "$Port") `
         -WorkingDirectory $Dir `
@@ -130,6 +169,30 @@ if ($Mode -eq "daemon") {
     Start-Sleep -Seconds 2
     $listenPids = Get-ListeningPortPids -TargetPort $Port
     $actualPid = if ($listenPids.Count -gt 0) { $listenPids[0] } else { $proc.Id }
+    Set-Content -LiteralPath $PidFile -Value $actualPid -Encoding ASCII
+    $proc.WaitForExit()
+    exit $proc.ExitCode
+} elseif ($Mode -eq "daemon") {
+    $launcher = @'
+import os, subprocess, sys
+py, log_path, err_path, workdir, port = sys.argv[1:6]
+flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+with open(log_path, "ab") as out_f, open(err_path, "ab") as err_f:
+    p = subprocess.Popen(
+        [py, "-m", "uvicorn", "backend.server:app", "--host", "0.0.0.0", "--port", port],
+        cwd=workdir,
+        stdin=subprocess.DEVNULL,
+        stdout=out_f,
+        stderr=err_f,
+        close_fds=True,
+        creationflags=flags,
+    )
+    print(p.pid)
+'@
+    $spawnedPid = $launcher | & $PythonBin - $PythonBin $LogFile $ErrLogFile $Dir "$Port"
+    Start-Sleep -Seconds 2
+    $listenPids = Get-ListeningPortPids -TargetPort $Port
+    $actualPid = if ($listenPids.Count -gt 0) { $listenPids[0] } else { [int]("$spawnedPid".Trim()) }
     Set-Content -LiteralPath $PidFile -Value $actualPid -Encoding ASCII
     Write-Host "Agent Command Center running in background (PID $actualPid)"
     Write-Host "  Local:     http://127.0.0.1:$Port"

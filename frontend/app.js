@@ -272,8 +272,8 @@ function formatInlineMd(escapedLine) {
   s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
     return `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
   });
-  // Bold
-  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  // Bold (allow single * inside **...**)
+  s = s.replace(/\*\*((?:[^*]|\*(?!\*))+?)\*\*/g, "<strong>$1</strong>");
   // Restore code tokens
   s = s.replace(/@@CODE(\d+)@@/g, (_, idx) => codeTokens[Number(idx)] || "");
   return s;
@@ -378,22 +378,46 @@ function renderMarkdown(raw) {
 
   const lines = escapeHtml(withPlaceholders).split("\n");
   const html = [];
-  let inUl = false;
-  let inOl = false;
+  // Stack of { tag: "ul" | "ol", indent: number, hasOpenLi: boolean }
+  const listStack = [];
+
+  const closeTopList = () => {
+    const top = listStack.pop();
+    if (!top) return;
+    if (top.hasOpenLi) html.push("</li>");
+    html.push(`</${top.tag}>`);
+  };
 
   const closeLists = () => {
-    if (inUl) {
-      html.push("</ul>");
-      inUl = false;
+    while (listStack.length) closeTopList();
+  };
+
+  const pushListItem = (tag, indent, contentHtml, startNum = 1) => {
+    // Close deeper lists
+    while (listStack.length && listStack[listStack.length - 1].indent > indent) {
+      closeTopList();
     }
-    if (inOl) {
-      html.push("</ol>");
-      inOl = false;
+    const top = listStack[listStack.length - 1];
+    if (top && top.indent === indent && top.tag !== tag) {
+      closeTopList();
     }
+    const cur = listStack[listStack.length - 1];
+    if (cur && cur.indent === indent && cur.tag === tag) {
+      if (cur.hasOpenLi) html.push("</li>");
+      html.push(`<li>${contentHtml}`);
+      cur.hasOpenLi = true;
+      return;
+    }
+    // Open a new (possibly nested) list inside current <li> if any
+    const openTag = tag === "ol" && startNum !== 1 ? `<ol start="${startNum}">` : `<${tag}>`;
+    html.push(`${openTag}<li>${contentHtml}`);
+    listStack.push({ tag, indent, hasOpenLi: true });
   };
 
   for (const line of lines) {
-    const trimmed = line.trim();
+    const expanded = line.replace(/\t/g, "  ");
+    const indent = expanded.match(/^(\s*)/)[1].length;
+    const trimmed = expanded.trim();
     const blockMatch = trimmed.match(/^@@BLOCK(\d+)@@$/);
     if (blockMatch) {
       closeLists();
@@ -418,28 +442,12 @@ function renderMarkdown(raw) {
     }
     const ulMatch = trimmed.match(/^[-*•]\s+(.+)$/);
     if (ulMatch) {
-      if (inOl) {
-        html.push("</ol>");
-        inOl = false;
-      }
-      if (!inUl) {
-        html.push("<ul>");
-        inUl = true;
-      }
-      html.push(`<li>${formatInlineMd(ulMatch[1])}</li>`);
+      pushListItem("ul", indent, formatInlineMd(ulMatch[1]));
       continue;
     }
-    const olMatch = trimmed.match(/^\d+\.\s+(.+)$/);
+    const olMatch = trimmed.match(/^(\d+)\.\s+(.+)$/);
     if (olMatch) {
-      if (inUl) {
-        html.push("</ul>");
-        inUl = false;
-      }
-      if (!inOl) {
-        html.push("<ol>");
-        inOl = true;
-      }
-      html.push(`<li>${formatInlineMd(olMatch[1])}</li>`);
+      pushListItem("ol", indent, formatInlineMd(olMatch[2]), Number(olMatch[1]));
       continue;
     }
     closeLists();
@@ -1195,9 +1203,12 @@ function sortHerdrPanes(panes) {
 function splitHerdrLabel(pane) {
   const rawTitle = (pane.title || "").trim();
   const m = rawTitle.match(/^\[([^\]]+)\]\s*agy$/i);
+  const terminalName = String(pane.terminal_name || pane.pane_label || pane.workspace_label || "").trim();
   const accountPrefix = String(pane.account || "").trim();
   const name = m
     ? m[1]
+    : terminalName
+    ? (pane.machine ? `${pane.machine} · ${terminalName}` : terminalName)
     : pane.machine
     ? (accountPrefix ? `${pane.machine} · ${accountPrefix}` : pane.machine)
     : accountPrefix
@@ -2009,18 +2020,25 @@ function mergeHerdrWithHistory(dbMsgs, histMsgs) {
       histTimeByStep.set(st, Number(h.created_at));
     }
   }
+  const dedupeKey = (msg) => {
+    const prefix = msg.sender === "user" ? "u" : "a";
+    const norm = String(msg.content || "")
+      .replace(/\s*\[첨부 파일:[^\]]*\]\s*$/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 120);
+    return `${prefix}:${norm}`;
+  };
   for (const m of dbMsgs) {
     if (Number.isInteger(m.meta?.step_index) && m.meta.step_index >= 0) {
       seenSteps.add(m.meta.step_index);
     }
-    const key = `${m.sender === "user" ? "u" : "a"}:${(m.content || "").trim().slice(0, 120)}`;
-    seenText.add(key);
+    seenText.add(dedupeKey(m));
   }
   const extraHist = histMsgs.filter((h) => {
     const st = h.meta?.step_index;
     if (Number.isInteger(st) && seenSteps.has(st)) return false;
-    const key = `${h.sender === "user" ? "u" : "a"}:${(h.content || "").trim().slice(0, 120)}`;
-    if (seenText.has(key)) return false;
+    if (seenText.has(dedupeKey(h))) return false;
     return true;
   });
   const effectiveTs = (m) => {
@@ -2086,7 +2104,6 @@ function renderLiveCardHtml(liveData, fallbackText = "") {
   const toolLabel = liveData?.tool_label || fallbackText || "작업 진행 중…";
   const elapsed = Number(liveData?.elapsed_sec || 0);
   const elapsedStr = elapsed > 0 ? `${Math.floor(elapsed / 60)}분 ${elapsed % 60}초` : "실시간";
-  const tail = (liveData?.live_tail || "").trim();
   return `
     <div class="live-card">
       <div class="live-status-row">
@@ -2094,7 +2111,6 @@ function renderLiveCardHtml(liveData, fallbackText = "") {
         <span class="live-tool-label">${escapeHtml(toolLabel)}</span>
         <span class="live-elapsed">${escapeHtml(elapsedStr)}</span>
       </div>
-      ${tail ? `<pre class="live-tail-pre scroller" data-raw-text="${escapeHtml(tail)}">${renderTerminalHtml(tail)}</pre>` : ""}
     </div>
   `;
 }
@@ -2138,7 +2154,6 @@ function _flushPendingLivePatches() {
     ];
     if (!rows.length) continue;
 
-    const tail = (liveData?.live_tail || "").trim();
     const toolLabel = liveData?.tool_label || "작업 진행 중…";
     const elapsed = Number(liveData?.elapsed_sec || 0);
     const elapsedStr = elapsed > 0 ? `${Math.floor(elapsed / 60)}분 ${elapsed % 60}초` : "실시간";
@@ -2150,21 +2165,14 @@ function _flushPendingLivePatches() {
       const wasNearBottom = feed ? (feed.scrollHeight - feed.scrollTop - feed.clientHeight < 90) : false;
 
       const card = docEl.querySelector(".live-card");
-      const pre = card?.querySelector(".live-tail-pre");
-      if (card && Boolean(tail) === Boolean(pre)) {
+      if (card) {
+        card.querySelector(".live-tail-pre")?.remove();
         const labelEl = card.querySelector(".live-tool-label");
         const elapsedEl = card.querySelector(".live-elapsed");
         if (labelEl) labelEl.textContent = toolLabel;
         if (elapsedEl) elapsedEl.textContent = elapsedStr;
-        if (pre && pre.dataset.rawText !== tail) {
-          const preNearBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 28;
-          setTerminalPreContent(pre, tail);
-          if (preNearBottom) pre.scrollTop = pre.scrollHeight;
-        }
       } else {
         docEl.innerHTML = renderLiveCardHtml(liveData);
-        const newPre = docEl.querySelector(".live-tail-pre");
-        if (newPre) newPre.scrollTop = newPre.scrollHeight;
       }
       const parentInner = row.closest("#chat-inner, .split-chat-inner");
       if (parentInner) parentInner._lastRenderHtml = "";
@@ -5907,7 +5915,7 @@ function renderSplitSlot(slotIdx, { forceScroll = false, metaOnly = false } = {}
   const slashGrp = paneEl.querySelector(".split-slash-group");
   const ta = paneEl.querySelector(".split-prompt-input");
 
-  const optsSig = `${chKey}|${state.herdrPanes.map((p) => `${p.pane_id}:${p.account || ""}:${p.model || ""}`).join(",")}|${state.agents.filter((a) => a.enabled).map((a) => a.id).join(",")}`;
+  const optsSig = `${chKey}|${state.herdrPanes.map((p) => `${p.pane_id}:${p.terminal_name || ""}:${p.account || ""}:${p.model || ""}`).join(",")}|${state.agents.filter((a) => a.enabled).map((a) => a.id).join(",")}`;
   if (document.activeElement !== selectEl && selectEl.dataset.sig !== optsSig) {
     selectEl.dataset.sig = optsSig;
     selectEl.innerHTML = buildChannelSelectOptionsHtml(chKey);
