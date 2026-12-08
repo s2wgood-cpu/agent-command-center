@@ -61,6 +61,7 @@ from .cockpit_service import (
     parse_agy_usage_text,
     save_agy_quota_cache,
 )
+from .flow_music_service import load_flow_music_status
 from .novel_service import load_novel_status
 from .config_store import ConfigStore
 from .file_service import (
@@ -1642,6 +1643,10 @@ def create_app(
     @app.get("/api/novel/status")
     async def api_novel_status():
         return await asyncio.to_thread(load_novel_status)
+
+    @app.get("/api/flow-music/status")
+    async def api_flow_music_status():
+        return await asyncio.to_thread(load_flow_music_status)
 
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket):

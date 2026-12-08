@@ -105,6 +105,7 @@ const state = {
   settings: {},
   cockpit: null,
   novelStatus: null,
+  flowMusicStatus: null,
   cockpitSubTab: "accounts",
   cockpitFilter: "all", // "all" | "ready_5h" | "has_flow" | "paid"
   cockpitSort: "current_first",
@@ -4612,9 +4613,10 @@ async function loadCockpitState({ silent = false, refresh = false } = {}) {
   }
   try {
     const ckUrl = refresh ? "/api/cockpit/state?refresh=1" : "/api/cockpit/state";
-    const [ckResult, novelResult] = await Promise.allSettled([
+    const [ckResult, novelResult, musicResult] = await Promise.allSettled([
       api(ckUrl),
       api("/api/novel/status"),
+      api("/api/flow-music/status"),
     ]);
     if (ckResult.status === "fulfilled") {
       state.cockpit = ckResult.value;
@@ -4623,6 +4625,9 @@ async function loadCockpitState({ silent = false, refresh = false } = {}) {
     }
     if (novelResult.status === "fulfilled") {
       state.novelStatus = novelResult.value;
+    }
+    if (musicResult.status === "fulfilled") {
+      state.flowMusicStatus = musicResult.value;
     }
     renderSidebar();
   } catch (err) {
@@ -4850,7 +4855,10 @@ function mountCockpitShell(host) {
 
       <section id="ck-panel-accounts" class="ck-panel" role="tabpanel">
         <div id="ck-accounts-kpis" class="cockpit-kpis"></div>
-        <div id="ck-novel-card" class="ck-novel-section" hidden></div>
+        <div id="ck-projects-row" class="ck-projects-row" hidden>
+          <div id="ck-novel-card" class="ck-novel-section" hidden></div>
+          <div id="ck-music-card" class="ck-music-section" hidden></div>
+        </div>
 
         <div class="ck-filter-row">
           <div class="ck-chip-group" role="group" aria-label="계정 빠른 필터">
@@ -5004,7 +5012,19 @@ function renderCockpitView() {
   }
 
   renderNovelStatusCard();
+  renderFlowMusicCard();
+  updateProjectsRowVisibility();
   renderCockpitGridOnly();
+}
+
+function updateProjectsRowVisibility() {
+  const row = $("#ck-projects-row");
+  if (!row) return;
+  const novelHost = $("#ck-novel-card");
+  const musicHost = $("#ck-music-card");
+  const visibleCount = [novelHost, musicHost].filter((el) => el && !el.hidden).length;
+  row.hidden = visibleCount === 0;
+  row.classList.toggle("is-single", visibleCount === 1);
 }
 
 function renderNovelStatusCard() {
@@ -5055,6 +5075,62 @@ function renderNovelStatusCard() {
       </div>
       ${snapEntries ? `<div class="ck-novel-snap-list">${snapEntries}</div>` : ""}
       ${recentChips ? `<div class="ck-novel-recent"><span class="ck-novel-recent-label">최근 작업</span>${recentChips}</div>` : ""}
+    </article>
+  `;
+}
+
+function renderFlowMusicCard() {
+  const host = $("#ck-music-card");
+  if (!host) return;
+  const music = state.flowMusicStatus;
+  if (!music || !music.available) {
+    host.hidden = true;
+    host.innerHTML = "";
+    return;
+  }
+
+  host.hidden = false;
+  const totalTracks = Number(music.total_tracks || 0);
+  const todayCount = Number(music.today_count || 0);
+  const updatedStr = music.updated_at ? formatCockpitTime(music.updated_at) : "-";
+  const byPreset = Array.isArray(music.by_preset) ? music.by_preset : [];
+  const byDate = Array.isArray(music.by_date) ? music.by_date : [];
+
+  const presetChips = byPreset
+    .map((p) => `<span class="ck-music-preset-chip" title="${escapeHtml(p.preset)}">${escapeHtml(p.label)} <strong>${Number(p.count || 0)}</strong></span>`)
+    .join("");
+
+  const dateRows = byDate
+    .slice(0, 7)
+    .map((d) => {
+      const breakdown = (d.presets || [])
+        .map((p) => `${p.label} ${Number(p.count || 0)}`)
+        .join(" · ");
+      return `
+        <div class="ck-music-date-item">
+          <span class="ck-music-date-label">${escapeHtml(d.date)}</span>
+          <strong class="ck-music-date-count">${Number(d.count || 0)}곡</strong>
+          <span class="ck-music-date-presets">${escapeHtml(breakdown)}</span>
+        </div>
+      `;
+    })
+    .join("");
+
+  host.innerHTML = `
+    <article class="ck-music-card">
+      <div class="ck-music-head">
+        <div class="ck-music-title-wrap">
+          <span class="ck-music-badge">플로우 뮤직 · flow-music</span>
+          <h3 class="ck-music-title">🎵 생성 음악 현황</h3>
+        </div>
+        <div class="ck-music-stats">
+          <span class="ck-music-stat">누적 <strong>${totalTracks}</strong>곡</span>
+          <span class="ck-music-stat">오늘 <strong>${todayCount}</strong>곡</span>
+          <span class="ck-music-stat muted">갱신 ${escapeHtml(updatedStr)}</span>
+        </div>
+      </div>
+      ${presetChips ? `<div class="ck-music-presets"><span class="ck-music-section-label">프리셋별</span><div class="ck-music-preset-list">${presetChips}</div></div>` : ""}
+      ${dateRows ? `<div class="ck-music-dates"><span class="ck-music-section-label">일별 생성</span><div class="ck-music-date-list">${dateRows}</div></div>` : `<div class="ck-music-empty">생성된 음악이 아직 없습니다.</div>`}
     </article>
   `;
 }

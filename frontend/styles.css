@@ -4686,9 +4686,175 @@ body.is-kbd-open .composer-wrap {
 }
 
 
-/* Novel Project Status Card in Cockpit View */
-.ck-novel-section {
+/* Novel & Flow Music Project Status Cards in Cockpit View */
+.ck-projects-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
   width: 100%;
+  align-items: stretch;
+}
+
+.ck-projects-row[hidden],
+.ck-novel-section[hidden],
+.ck-music-section[hidden] {
+  display: none;
+}
+
+.ck-projects-row.is-single {
+  grid-template-columns: 1fr;
+}
+
+.ck-novel-section,
+.ck-music-section {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+}
+
+.ck-novel-card,
+.ck-music-card {
+  width: 100%;
+}
+
+.ck-music-card {
+  padding: 14px 16px;
+  border-radius: 13px;
+  background:
+    linear-gradient(180deg, color-mix(in srgb, #38bdf8 7%, transparent), transparent 65%),
+    var(--ck-surface);
+  border: 1px solid color-mix(in srgb, #38bdf8 32%, var(--ck-border));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ck-music-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+}
+
+.ck-music-title-wrap {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ck-music-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, #38bdf8 16%, transparent);
+  color: #38bdf8;
+  border: 1px solid color-mix(in srgb, #38bdf8 35%, transparent);
+}
+
+.ck-music-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--ck-text);
+}
+
+.ck-music-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--ck-text);
+}
+
+.ck-music-stat.muted {
+  color: var(--ck-muted);
+}
+
+.ck-music-presets,
+.ck-music-dates {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ck-music-section-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ck-muted);
+}
+
+.ck-music-preset-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ck-music-preset-chip {
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--ck-border);
+  background: var(--ck-surface);
+  color: var(--ck-text);
+}
+
+.ck-music-preset-chip strong {
+  color: #38bdf8;
+  margin-left: 3px;
+}
+
+.ck-music-date-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+.ck-music-date-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--ck-surface) 70%, transparent);
+  border: 1px solid var(--ck-border);
+}
+
+.ck-music-date-label {
+  font-weight: 600;
+  color: var(--ck-text);
+  flex: 0 0 auto;
+}
+
+.ck-music-date-count {
+  color: #38bdf8;
+  flex: 0 0 auto;
+}
+
+.ck-music-date-presets {
+  color: var(--ck-muted);
+  font-size: 11.5px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ck-music-empty {
+  font-size: 12px;
+  color: var(--ck-muted);
+}
+
+@media (max-width: 900px) {
+  .ck-projects-row {
+    grid-template-columns: 1fr;
+  }
 }
 
 .ck-novel-card {
