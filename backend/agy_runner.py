@@ -218,11 +218,21 @@ def get_transcript_usage(
     }
 
 
+_AGY_FRESH_PLACEHOLDER_PREFIXES = (
+    "auto mode:",
+    "type a message",
+    "type your message",
+    "ask anything",
+    "enter a prompt",
+)
+
+
 def _is_fresh_agy_screen(text: str) -> bool:
     """Return True when terminal text shows the fresh Antigravity CLI welcome banner with no turns yet."""
-    if not text or "Antigravity CLI" not in text:
+    clean = ANSI_RE.sub("", text or "")
+    if not clean or "Antigravity CLI" not in clean:
         return False
-    lines = text.splitlines()
+    lines = clean.splitlines()
     banner_idx = -1
     for i, line in enumerate(lines):
         if "Antigravity CLI" in line:
@@ -236,7 +246,8 @@ def _is_fresh_agy_screen(text: str) -> bool:
         if s.startswith(("● ", "○ ", "✓ ", "✗ ")):
             return False
         if s.startswith(">"):
-            if s[1:].strip():
+            rest = s[1:].strip()
+            if rest and not rest.lower().startswith(_AGY_FRESH_PLACEHOLDER_PREFIXES):
                 return False
     return True
 
@@ -1916,6 +1927,12 @@ def _fetch_herdr_scope_panes(
         is_turn_active = raw_agent_status not in {"idle", "done", "shell"}
         is_fresh_title = task_title.strip().lower() == "what is your project"
         is_fresh_agy = False
+        if agent_kind == "agy" and not is_turn_active and is_fresh_title:
+            # `herdr` can retain the previous `agent_session` across `/new` (and server restarts)
+            # while the TUI title is already reset to "What Is Your Project".
+            session_id = ""
+            is_fresh_agy = True
+            _PANE_MAIN_SESSION_CACHE.pop(pane_id, None)
         if not machine and agent_kind == "agy" and not session_id:
             if is_turn_active:
                 _PANE_FRESH_AGY_CACHE.pop(pane_id, None)

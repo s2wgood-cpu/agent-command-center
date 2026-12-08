@@ -213,6 +213,12 @@ def test_transcript_usage_checkpoint_and_fresh_screen(tmp_path: Path, monkeypatc
     )
     assert agy_runner._is_fresh_agy_screen(fresh_screen) is True
 
+    fresh_auto_screen = fresh_screen.replace(
+        ">\n",
+        "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n",
+    )
+    assert agy_runner._is_fresh_agy_screen(fresh_auto_screen) is True
+
     active_screen = fresh_screen.replace(">\n", "> hello\n● Working on it\n>\n")
     assert agy_runner._is_fresh_agy_screen(active_screen) is False
 
@@ -306,10 +312,41 @@ def test_new_conversation_keeps_reset_guard_and_skips_old_session_fallback(tmp_p
     assert panes[0]["transcript_usage"]["user_turns"] == 0
     assert panes[0]["transcript_usage"]["level"] == "ok"
 
-    # Even if reset guard is cleared (e.g. server restart), "What Is Your Project" must not bind old session.
+    # Even if reset guard is cleared (e.g. server restart) or herdr still reports old agent_session,
+    # "What Is Your Project" in idle state must not bind the old 27-turn session.
     agy_runner._PANE_RESET_SESSION.clear()
     panes_after_restart = agy_runner._fetch_herdr_scope_panes(machine="", tab_order_base=0, brain_dir=tmp_path / "brain")
     assert len(panes_after_restart) == 1
     assert panes_after_restart[0]["session_id"] == ""
     assert panes_after_restart[0]["transcript_usage"]["user_turns"] == 0
     assert panes_after_restart[0]["transcript_usage"]["level"] == "ok"
+
+    def _fake_subproc_run_with_stale_session(cmd, **kwargs):
+        if "pane" in cmd and "list" in cmd:
+            return _FakeProc(
+                json.dumps(
+                    {
+                        "result": {
+                            "panes": [
+                                {
+                                    "pane_id": "w3:p1",
+                                    "agent": "agy",
+                                    "agent_status": "idle",
+                                    "title": "What Is Your Project",
+                                    "agent_session": {"value": old_sid},
+                                    "cwd": str(tmp_path / "proj"),
+                                    "tab_id": "w3",
+                                }
+                            ]
+                        }
+                    }
+                )
+            )
+        return _FakeProc(json.dumps({"result": {}}))
+
+    monkeypatch.setattr(agy_runner.subprocess, "run", _fake_subproc_run_with_stale_session)
+    panes_stale_herdr = agy_runner._fetch_herdr_scope_panes(machine="", tab_order_base=0, brain_dir=tmp_path / "brain")
+    assert len(panes_stale_herdr) == 1
+    assert panes_stale_herdr[0]["session_id"] == ""
+    assert panes_stale_herdr[0]["transcript_usage"]["user_turns"] == 0
+    assert panes_stale_herdr[0]["transcript_usage"]["level"] == "ok"
