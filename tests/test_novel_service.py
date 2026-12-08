@@ -41,6 +41,28 @@ def test_load_novel_status_reads_chapters_and_snapshot(tmp_path: Path) -> None:
     assert res["snapshot"]["소지금"] == "은화 32닢"
 
 
+def test_load_novel_status_reads_recent_updates_from_worklog(tmp_path: Path) -> None:
+    novel_dir = tmp_path / "novel"
+    (novel_dir / "chapters_v4").mkdir(parents=True)
+    (novel_dir / "chapters_v4" / "1화_시작.md").write_text("본문", encoding="utf-8")
+
+    worklog = tmp_path / "fantasy-novel.md"
+    worklog.write_text(
+        "# 작업 로그\n\n<!-- LOG_TOP -->\n\n"
+        "### 2026-12-08 08:19 - 10화 리아 복장 대사 수정\n"
+        "- 변경: 브란 대사로 이동\n\n"
+        "### 2026-12-07 21:50 - 히로인 6인 특징 반영\n"
+        "- 변경: 시그니처 특징 기록\n",
+        encoding="utf-8",
+    )
+
+    res = load_novel_status(novel_dir, worklog_path=worklog)
+    assert len(res["recent_updates"]) == 2
+    assert res["recent_updates"][0]["date"] == "12-08"
+    assert res["recent_updates"][0]["title"] == "10화 리아 복장 대사 수정"
+    assert res["recent_updates"][0]["summary"] == "브란 대사로 이동"
+
+
 def test_api_novel_status_endpoint(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv("NOVEL_PROJECT_DIR", str(tmp_path / "missing"))
     app = create_app()

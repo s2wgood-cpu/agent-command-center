@@ -5041,6 +5041,7 @@ function renderNovelStatusCard() {
   const latest = novel.latest_chapter;
   const snap = novel.snapshot || {};
   const recent = Array.isArray(novel.recent_chapters) ? novel.recent_chapters : [];
+  const recentUpdates = Array.isArray(novel.recent_updates) ? novel.recent_updates : [];
   const totalCharsStr = Number(novel.total_chars || 0).toLocaleString("ko-KR");
   const latestTitle = latest ? `${latest.number}화 · ${latest.title}` : "-";
   const latestChars = latest ? `${Number(latest.char_count || 0).toLocaleString("ko-KR")}자` : "-";
@@ -5053,6 +5054,16 @@ function renderNovelStatusCard() {
 
   const recentChips = recent
     .map((ch) => `<span class="ck-novel-ch-chip" title="${escapeHtml(`${ch.number}화 ${ch.title} (${Number(ch.char_count || 0).toLocaleString("ko-KR")}자)`)}">${escapeHtml(`${ch.number}화`)} <small>${Number(ch.char_count || 0).toLocaleString("ko-KR")}자</small></span>`)
+    .join("");
+
+  const updateRows = recentUpdates
+    .slice(0, 4)
+    .map((u) => `
+      <div class="ck-novel-update-item" title="${escapeHtml(u.summary || u.title || "")}">
+        <span class="ck-novel-update-date">${escapeHtml(u.date || "")}</span>
+        <span class="ck-novel-update-title">${escapeHtml(u.title || "")}</span>
+      </div>
+    `)
     .join("");
 
   host.innerHTML = `
@@ -5075,6 +5086,7 @@ function renderNovelStatusCard() {
       </div>
       ${snapEntries ? `<div class="ck-novel-snap-list">${snapEntries}</div>` : ""}
       ${recentChips ? `<div class="ck-novel-recent"><span class="ck-novel-recent-label">최근 작업</span>${recentChips}</div>` : ""}
+      ${updateRows ? `<div class="ck-novel-updates"><span class="ck-novel-recent-label">최근 설정·수정</span><div class="ck-novel-update-list">${updateRows}</div></div>` : ""}
     </article>
   `;
 }
