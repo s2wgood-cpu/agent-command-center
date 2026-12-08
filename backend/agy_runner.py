@@ -91,6 +91,7 @@ _SESSION_KIND_CACHE: dict[tuple[str, str], bool] = {}
 _PANE_MAIN_SESSION_CACHE: dict[str, str] = {}
 _PANE_RESET_SESSION: dict[str, str] = {}
 _PANE_COMPACT_BASELINE: dict[str, tuple[str, int, int, int]] = {}
+_PANE_FRESH_AGY_CACHE: dict[str, tuple[float, bool]] = {}
 _TRANSCRIPT_USAGE_CACHE: dict[tuple[str, str], tuple[float, int, int, dict[str, Any]]] = {}
 
 TRANSCRIPT_WARN_TURNS = max(1, int(os.getenv("ACC_TRANSCRIPT_WARN_TURNS", "12") or 12))
@@ -131,12 +132,32 @@ def get_transcript_usage(
     else:
         steps = 0
         user_turns = 0
+        post_compact_bytes = 0
+        compacted = False
         try:
             with compact_path.open("r", encoding="utf-8", errors="replace") as fh:
                 for line in fh:
                     if not line.strip():
                         continue
+                    line_bytes = len(line.encode("utf-8", errors="replace"))
+                    if "CHECKPOINT" in line and "compaction" in line:
+                        try:
+                            obj = json.loads(line)
+                            if (
+                                isinstance(obj, dict)
+                                and obj.get("type") == "CHECKPOINT"
+                                and isinstance(obj.get("content"), str)
+                                and "# Resuming from a compaction" in obj["content"]
+                            ):
+                                user_turns = 0
+                                steps = 0
+                                post_compact_bytes = 0
+                                compacted = True
+                                continue
+                        except json.JSONDecodeError:
+                            pass
                     steps += 1
+                    post_compact_bytes += line_bytes
                     if "USER_INPUT" in line:
                         try:
                             obj = json.loads(line)
@@ -146,14 +167,20 @@ def get_transcript_usage(
                             pass
         except OSError:
             return None
+        eff_full_bytes = (
+            int(full_bytes * (post_compact_bytes / max(1, compact_bytes)))
+            if compacted
+            else full_bytes
+        )
         raw_metrics = {
             "user_turns": user_turns,
             "steps": steps,
-            "full_bytes": full_bytes,
+            "full_bytes": eff_full_bytes,
+            "compacted": compacted,
         }
         _TRANSCRIPT_USAGE_CACHE[cache_key] = (mtime, compact_bytes, full_bytes, raw_metrics)
 
-    base_turns, base_steps, base_bytes = baseline or (0, 0, 0)
+    base_turns, base_steps, base_bytes = (0, 0, 0) if raw_metrics.get("compacted") else (baseline or (0, 0, 0))
     user_turns = max(0, int(raw_metrics["user_turns"]) - base_turns)
     steps = max(0, int(raw_metrics["steps"]) - base_steps)
     eff_bytes = max(0, int(raw_metrics["full_bytes"]) - base_bytes)
@@ -191,6 +218,43 @@ def get_transcript_usage(
     }
 
 
+def _is_fresh_agy_screen(text: str) -> bool:
+    """Return True when terminal text shows the fresh Antigravity CLI welcome banner with no turns yet."""
+    if not text or "Antigravity CLI" not in text:
+        return False
+    lines = text.splitlines()
+    banner_idx = -1
+    for i, line in enumerate(lines):
+        if "Antigravity CLI" in line:
+            banner_idx = i
+    if banner_idx < 0:
+        return False
+    for line in lines[banner_idx + 1 :]:
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith(("● ", "○ ", "✓ ", "✗ ")):
+            return False
+        if s.startswith(">"):
+            if s[1:].strip():
+                return False
+    return True
+
+
+def _is_herdr_pane_fresh_agy(pane_id: str, *, ttl_sec: float = 4.0) -> bool:
+    """Check (with short TTL cache) whether a local idle `agy` pane is on a fresh welcome screen."""
+    if not pane_id or "@" in pane_id:
+        return False
+    now = time.monotonic()
+    cached = _PANE_FRESH_AGY_CACHE.get(pane_id)
+    if cached and (now - cached[0]) < ttl_sec:
+        return cached[1]
+    res = read_herdr_pane(pane_id, max_lines=35)
+    is_fresh = bool(res.get("ok") and _is_fresh_agy_screen(str(res.get("text") or "")))
+    _PANE_FRESH_AGY_CACHE[pane_id] = (now, is_fresh)
+    return is_fresh
+
+
 def mark_pane_new_conversation(pane_id: str, old_session_id: str = "") -> None:
     """Clear cached session/threshold state when `/new` or `/clear` is run on a pane."""
     if not pane_id:
@@ -198,6 +262,7 @@ def mark_pane_new_conversation(pane_id: str, old_session_id: str = "") -> None:
     prev = old_session_id or _PANE_MAIN_SESSION_CACHE.pop(pane_id, "")
     _PANE_MAIN_SESSION_CACHE.pop(pane_id, None)
     _PANE_COMPACT_BASELINE.pop(pane_id, None)
+    _PANE_FRESH_AGY_CACHE[pane_id] = (time.monotonic(), True)
     if prev:
         _PANE_RESET_SESSION[pane_id] = prev
     else:
@@ -1851,19 +1916,27 @@ def _fetch_herdr_scope_panes(
         last_activity_at = 0.0
         raw_agent_status = "shell" if agent_kind == "shell" else ag.get("agent_status", "idle")
         is_turn_active = raw_agent_status not in {"idle", "done", "shell"}
+        is_fresh_agy = False
         if not machine and agent_kind == "agy" and not session_id:
-            if local_candidates is None:
-                local_candidates = _load_local_agy_session_candidates(base_brain)
-            matched_sid, matched_title = _match_local_agy_session(
-                local_candidates,
-                used_local_sessions,
-                cwd=str(ag.get("cwd") or ""),
-                is_active=is_turn_active,
-            )
-            if matched_sid:
-                session_id = matched_sid
-                if not task_title and matched_title:
-                    task_title = matched_title
+            if is_turn_active:
+                _PANE_FRESH_AGY_CACHE.pop(pane_id, None)
+            else:
+                is_fresh_agy = _is_herdr_pane_fresh_agy(pane_id)
+            if is_fresh_agy:
+                _PANE_MAIN_SESSION_CACHE.pop(pane_id, None)
+            else:
+                if local_candidates is None:
+                    local_candidates = _load_local_agy_session_candidates(base_brain)
+                matched_sid, matched_title = _match_local_agy_session(
+                    local_candidates,
+                    used_local_sessions,
+                    cwd=str(ag.get("cwd") or ""),
+                    is_active=is_turn_active,
+                )
+                if matched_sid:
+                    session_id = matched_sid
+                    if not task_title and matched_title:
+                        task_title = matched_title
 
         reset_old_sid = _PANE_RESET_SESSION.get(pane_id, "")
         if reset_old_sid:
@@ -1935,7 +2008,7 @@ def _fetch_herdr_scope_panes(
         elif agent_kind == "agy":
             if raw_agent_status == "blocked":
                 pending_question = detect_terminal_approval_prompt(pane_id)
-            if pane_id in _PANE_RESET_SESSION:
+            if is_fresh_agy or pane_id in _PANE_RESET_SESSION:
                 transcript_usage = {
                     "user_turns": 0,
                     "steps": 0,

@@ -159,3 +159,59 @@ def test_transcript_usage_reset_and_compact_baseline(tmp_path: Path, monkeypatch
     agy_runner.mark_pane_new_conversation("pane-1", sid)
     assert agy_runner._PANE_RESET_SESSION.get("pane-1") == sid
     assert "pane-1" not in agy_runner._PANE_COMPACT_BASELINE
+
+
+def test_transcript_usage_checkpoint_and_fresh_screen(tmp_path: Path, monkeypatch) -> None:
+    import json
+    from backend import agy_runner
+
+    sid = "conv-ckpt-789"
+    logs_dir = tmp_path / sid / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+    compact = logs_dir / "transcript.jsonl"
+    full = logs_dir / "transcript_full.jsonl"
+
+    monkeypatch.setattr(agy_runner, "TRANSCRIPT_WARN_TURNS", 3)
+    monkeypatch.setattr(agy_runner, "TRANSCRIPT_WARN_STEPS", 10)
+    monkeypatch.setattr(agy_runner, "TRANSCRIPT_WARN_KB", 10.0)
+    monkeypatch.setattr(agy_runner, "TRANSCRIPT_CRIT_TURNS", 5)
+    monkeypatch.setattr(agy_runner, "TRANSCRIPT_CRIT_STEPS", 20)
+    monkeypatch.setattr(agy_runner, "TRANSCRIPT_CRIT_KB", 20.0)
+    agy_runner._TRANSCRIPT_USAGE_CACHE.clear()
+
+    lines = [json.dumps({"type": "USER_INPUT", "content": f"old{i}"}) for i in range(6)]
+    lines.append(
+        json.dumps(
+            {
+                "type": "CHECKPOINT",
+                "source": "SYSTEM",
+                "content": "# Resuming from a compaction\n\nsummary",
+            }
+        )
+    )
+    lines.append(json.dumps({"type": "USER_INPUT", "content": "after1"}))
+    text = "\n".join(lines) + "\n"
+    compact.write_text(text, encoding="utf-8")
+    full.write_text(text, encoding="utf-8")
+
+    usage = agy_runner.get_transcript_usage(sid, brain_dir=tmp_path)
+    assert usage is not None
+    assert usage["user_turns"] == 1
+    assert usage["steps"] == 1
+    assert usage["level"] == "ok"
+
+    fresh_screen = (
+        "      ▄▀▀▄        Antigravity CLI 1.5.25\n"
+        "     ▀▀▀▀▀▀       user@example.com (Google AI Pro)\n"
+        "    ▀▀▀▀▀▀▀▀      Gemini 4 Hydrogen (Medium)\n"
+        "   ▄▀▀    ▀▀▄     F:/antigravity-work\n"
+        "  ▄▀▀      ▀▀▄\n\n"
+        "────────────────────────────────────\n"
+        ">\n"
+        "────────────────────────────────────\n"
+        "? for shortcuts\n"
+    )
+    assert agy_runner._is_fresh_agy_screen(fresh_screen) is True
+
+    active_screen = fresh_screen.replace(">\n", "> hello\n● Working on it\n>\n")
+    assert agy_runner._is_fresh_agy_screen(active_screen) is False
