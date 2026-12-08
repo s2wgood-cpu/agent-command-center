@@ -90,12 +90,22 @@ def _resolve_novel_worklog_path(worklog_path: Path | str | None = None) -> Path 
     return None
 
 
+def _parse_worklog_ts(dt_raw: str) -> float:
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(dt_raw, fmt).timestamp()
+        except ValueError:
+            continue
+    return 0.0
+
+
 def _load_recent_updates(
     root: Path,
     worklog_path: Path | str | None = None,
     limit: int = 4,
 ) -> list[dict[str, str]]:
-    """Load recent setting/revision summaries from Obsidian work log or local bible docs."""
+    """Load recent setting/revision summaries from Obsidian work log and newer local bible docs."""
+    updates: list[tuple[float, dict[str, str]]] = []
     wl_path = _resolve_novel_worklog_path(worklog_path)
     if wl_path is not None:
         try:
@@ -103,9 +113,8 @@ def _load_recent_updates(
         except Exception:
             lines = []
 
-        updates: list[dict[str, str]] = []
         in_logs = False
-        current: dict[str, str] | None = None
+        current: tuple[float, dict[str, str]] | None = None
 
         for raw_line in lines:
             line = raw_line.strip()
@@ -124,51 +133,67 @@ def _load_recent_updates(
                     if len(updates) >= limit:
                         break
                 dt_raw = m_entry.group(1).strip()
-                current = {
-                    "date": dt_raw[5:10] if len(dt_raw) >= 10 else dt_raw,
-                    "full_date": dt_raw,
-                    "title": m_entry.group(2).strip(),
-                    "summary": "",
-                }
+                current = (
+                    _parse_worklog_ts(dt_raw),
+                    {
+                        "date": dt_raw[5:10] if len(dt_raw) >= 10 else dt_raw,
+                        "full_date": dt_raw,
+                        "title": m_entry.group(2).strip(),
+                        "summary": "",
+                    },
+                )
                 continue
 
             if current is not None:
                 m_chg = WORKLOG_CHANGE_RE.match(line)
                 if m_chg:
-                    current["summary"] = _strip_md_emphasis(m_chg.group(1))
+                    current[1]["summary"] = _strip_md_emphasis(m_chg.group(1))
 
         if current is not None and len(updates) < limit:
             updates.append(current)
-        if updates:
-            return updates[:limit]
 
-    # Fallback: recently modified setting/plan markdown files in the novel root
+    newest_worklog_ts = max((ts for ts, _ in updates), default=0.0)
+
+    # Also check recently modified setting/plan markdown files in chapters_v4 and novel root
     setting_names = [
         ("story_plan_bible_v4.md", "설정 바이블"),
         ("character_relationships_v4.md", "인물 관계·설정표"),
         ("story_plan_v4.md", "집필 기획안"),
         ("story_summary_log_v4.md", "회차 요약 로그"),
     ]
-    fallback: list[tuple[float, dict[str, str]]] = []
+    search_dirs = [root / "chapters_v4", root]
+    local_items: list[tuple[float, dict[str, str]]] = []
     for fname, label in setting_names:
-        fpath = root / fname
-        if fpath.exists():
+        best_mtime = 0.0
+        for base_dir in search_dirs:
+            fpath = base_dir / fname
+            if not fpath.exists():
+                continue
             try:
-                mtime = fpath.stat().st_mtime
-                dt_str = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d")
-                fallback.append((
-                    mtime,
-                    {
-                        "date": dt_str[5:],
-                        "full_date": dt_str,
-                        "title": f"{label} 수정",
-                        "summary": fname,
-                    },
-                ))
+                mtime = float(fpath.stat().st_mtime)
+                if mtime > best_mtime:
+                    best_mtime = mtime
             except Exception:
                 continue
-    fallback.sort(key=lambda item: item[0], reverse=True)
-    return [item[1] for item in fallback[:limit]]
+        if best_mtime <= 0.0:
+            continue
+        if updates and best_mtime <= newest_worklog_ts + 60.0:
+            continue
+        dt_obj = datetime.fromtimestamp(best_mtime)
+        dt_str = dt_obj.strftime("%Y-%m-%d %H:%M")
+        local_items.append((
+            best_mtime,
+            {
+                "date": dt_str[5:10],
+                "full_date": dt_str,
+                "title": f"{label} 수정",
+                "summary": f"{fname} ({dt_obj.strftime('%H:%M')} 갱신)",
+            },
+        ))
+
+    combined = local_items + updates
+    combined.sort(key=lambda item: item[0], reverse=True)
+    return [item[1] for item in combined[:limit]]
 
 
 def load_novel_status(

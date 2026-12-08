@@ -63,6 +63,35 @@ def test_load_novel_status_reads_recent_updates_from_worklog(tmp_path: Path) -> 
     assert res["recent_updates"][0]["summary"] == "브란 대사로 이동"
 
 
+def test_load_novel_status_merges_newer_local_setting_files(tmp_path: Path) -> None:
+    import os
+    import time
+
+    novel_dir = tmp_path / "novel"
+    chapters_dir = novel_dir / "chapters_v4"
+    chapters_dir.mkdir(parents=True)
+    (chapters_dir / "1화_시작.md").write_text("본문", encoding="utf-8")
+
+    worklog = tmp_path / "fantasy-novel.md"
+    worklog.write_text(
+        "# 작업 로그\n\n<!-- LOG_TOP -->\n\n"
+        "### 2026-12-08 08:19 - 10화 리아 복장 대사 수정\n"
+        "- 변경: 브란 대사로 이동\n",
+        encoding="utf-8",
+    )
+
+    plan = chapters_dir / "story_plan_v4.md"
+    plan.write_text("# 기획안\n", encoding="utf-8")
+    now = time.time()
+    os.utime(plan, (now, now))
+
+    res = load_novel_status(novel_dir, worklog_path=worklog)
+    assert len(res["recent_updates"]) >= 2
+    assert res["recent_updates"][0]["title"] == "집필 기획안 수정"
+    assert "story_plan_v4.md" in res["recent_updates"][0]["summary"]
+    assert res["recent_updates"][1]["title"] == "10화 리아 복장 대사 수정"
+
+
 def test_api_novel_status_endpoint(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv("NOVEL_PROJECT_DIR", str(tmp_path / "missing"))
     app = create_app()
