@@ -72,20 +72,65 @@ function Get-ListeningPortPids {
     }
 }
 
+function Stop-ProcessTree {
+    param([int]$TargetPid)
+    if ($TargetPid -le 0 -or $TargetPid -eq $PID) { return }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $TargetPid" -ErrorAction SilentlyContinue
+        if ($proc -and $proc.ParentProcessId -gt 0 -and $proc.ParentProcessId -ne $PID) {
+            $parent = Get-CimInstance Win32_Process -Filter "ProcessId = $($proc.ParentProcessId)" -ErrorAction SilentlyContinue
+            if ($parent -and $parent.CommandLine -match 'uvicorn' -and $parent.CommandLine -match 'backend\.server:app') {
+                & taskkill.exe /F /T /PID $parent.ProcessId *> $null
+            }
+        }
+        & taskkill.exe /F /T /PID $TargetPid *> $null
+        Stop-Process -Id $TargetPid -Force -ErrorAction SilentlyContinue
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
 function Stop-ExistingHub {
+    $targets = New-Object System.Collections.Generic.HashSet[int]
+
     if (Test-Path -LiteralPath $PidFile) {
         $oldPidRaw = (Get-Content -LiteralPath $PidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
         if ($oldPidRaw -and ($oldPidRaw -match '^\d+$')) {
-            $oldPid = [int]$oldPidRaw
-            Stop-Process -Id $oldPid -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Milliseconds 500
+            [void]$targets.Add([int]$oldPidRaw)
         }
         Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
     }
+
     foreach ($p in (Get-ListeningPortPids -TargetPort $Port)) {
         if ($p -gt 0 -and $p -ne $PID) {
-            Stop-Process -Id $p -Force -ErrorAction SilentlyContinue
+            [void]$targets.Add([int]$p)
         }
+    }
+
+    try {
+        $stray = Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -match 'uvicorn' -and $_.CommandLine -match 'backend\.server:app' }
+        foreach ($s in $stray) {
+            if ($s.ProcessId -gt 0 -and $s.ProcessId -ne $PID) {
+                [void]$targets.Add([int]$s.ProcessId)
+            }
+        }
+    } catch {}
+
+    foreach ($tPid in $targets) {
+        Stop-ProcessTree -TargetPid $tPid
+    }
+
+    # Wait until the port is actually released before starting a new instance
+    for ($i = 0; $i -lt 25; $i++) {
+        $remaining = Get-ListeningPortPids -TargetPort $Port
+        if ($remaining.Count -eq 0) { break }
+        foreach ($p in $remaining) {
+            Stop-ProcessTree -TargetPid $p
+        }
+        Start-Sleep -Milliseconds 200
     }
 }
 
@@ -190,9 +235,17 @@ with open(log_path, "ab") as out_f, open(err_path, "ab") as err_f:
     print(p.pid)
 '@
     $spawnedPid = $launcher | & $PythonBin - $PythonBin $LogFile $ErrLogFile $Dir "$Port"
-    Start-Sleep -Seconds 2
-    $listenPids = Get-ListeningPortPids -TargetPort $Port
-    $actualPid = if ($listenPids.Count -gt 0) { $listenPids[0] } else { [int]("$spawnedPid".Trim()) }
+    $listenPids = @()
+    for ($i = 0; $i -lt 30; $i++) {
+        Start-Sleep -Milliseconds 300
+        $listenPids = Get-ListeningPortPids -TargetPort $Port
+        if ($listenPids.Count -gt 0) { break }
+    }
+    if ($listenPids.Count -eq 0) {
+        Write-Error "Agent Command Center failed to listen on port $Port. Check $ErrLogFile"
+        exit 1
+    }
+    $actualPid = $listenPids[0]
     Set-Content -LiteralPath $PidFile -Value $actualPid -Encoding ASCII
     Write-Host "Agent Command Center running in background (PID $actualPid)"
     Write-Host "  Local:     http://127.0.0.1:$Port"
