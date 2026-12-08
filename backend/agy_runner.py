@@ -265,8 +265,6 @@ def mark_pane_new_conversation(pane_id: str, old_session_id: str = "") -> None:
     _PANE_FRESH_AGY_CACHE[pane_id] = (time.monotonic(), True)
     if prev:
         _PANE_RESET_SESSION[pane_id] = prev
-    else:
-        _PANE_RESET_SESSION.pop(pane_id, None)
 
 
 def mark_pane_compacted(pane_id: str, session_id: str, *, brain_dir: Path | None = None) -> None:
@@ -1916,12 +1914,17 @@ def _fetch_herdr_scope_panes(
         last_activity_at = 0.0
         raw_agent_status = "shell" if agent_kind == "shell" else ag.get("agent_status", "idle")
         is_turn_active = raw_agent_status not in {"idle", "done", "shell"}
+        is_fresh_title = task_title.strip().lower() == "what is your project"
         is_fresh_agy = False
         if not machine and agent_kind == "agy" and not session_id:
             if is_turn_active:
                 _PANE_FRESH_AGY_CACHE.pop(pane_id, None)
             else:
-                is_fresh_agy = _is_herdr_pane_fresh_agy(pane_id)
+                is_fresh_agy = (
+                    is_fresh_title
+                    or (pane_id in _PANE_RESET_SESSION)
+                    or _is_herdr_pane_fresh_agy(pane_id)
+                )
             if is_fresh_agy:
                 _PANE_MAIN_SESSION_CACHE.pop(pane_id, None)
             else:
@@ -1942,6 +1945,8 @@ def _fetch_herdr_scope_panes(
         if reset_old_sid:
             if session_id == reset_old_sid:
                 session_id = ""
+                if not is_turn_active:
+                    is_fresh_agy = True
             elif session_id:
                 _PANE_RESET_SESSION.pop(pane_id, None)
 
@@ -1959,12 +1964,15 @@ def _fetch_herdr_scope_panes(
                 if remote_account_email and "@" in remote_account_email:
                     pane_account_email = remote_account_email
                     pane_account = remote_account_email.split("@", 1)[0].lower()
-                if not session_id and remote_latest[0]:
+                skip_remote_fallback = not is_turn_active and (is_fresh_title or pane_id in _PANE_RESET_SESSION)
+                if not session_id and not skip_remote_fallback and remote_latest[0] and remote_latest[0] != reset_old_sid:
                     session_id = remote_latest[0]
                 if session_id:
                     _PANE_MAIN_SESSION_CACHE[pane_id] = session_id
-                else:
-                    session_id = _PANE_MAIN_SESSION_CACHE.get(pane_id, "")
+                elif not skip_remote_fallback:
+                    cached_sid = _PANE_MAIN_SESSION_CACHE.get(pane_id, "")
+                    if cached_sid and cached_sid != reset_old_sid:
+                        session_id = cached_sid
                 last_activity_at = remote_latest[1]
                 if raw_agent_status == "blocked":
                     pending_question = detect_terminal_approval_prompt(pane_id)

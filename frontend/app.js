@@ -1617,7 +1617,7 @@ function syncStageHeader() {
     $("#btn-health-check").disabled = true;
     $("#btn-edit-active").disabled = true;
     $("#auth-banner").hidden = true;
-    const convMeta = getTranscriptUsageMeta(pane);
+    const convMeta = getTranscriptUsageMeta(activePane);
     const convPill = $("#conv-usage-pill");
     if (convPill) {
       if (convMeta) {
@@ -1629,7 +1629,7 @@ function syncStageHeader() {
         convPill.hidden = true;
       }
     }
-    renderConvThresholdBanner(pane);
+    renderConvThresholdBanner(activePane);
     renderQuestionCard();
     renderStepsBar();
     syncComposerTargetBar();
@@ -1652,7 +1652,7 @@ function syncStageHeader() {
     $("#btn-health-check").disabled = true;
     $("#btn-edit-active").disabled = true;
     $("#auth-banner").hidden = true;
-    const convMeta = getTranscriptUsageMeta(pane);
+    const convMeta = getTranscriptUsageMeta(activePane);
     const convPill = $("#conv-usage-pill");
     if (convPill) {
       if (convMeta) {
@@ -1664,7 +1664,7 @@ function syncStageHeader() {
         convPill.hidden = true;
       }
     }
-    renderConvThresholdBanner(pane);
+    renderConvThresholdBanner(activePane);
     renderQuestionCard();
     renderStepsBar();
     syncComposerTargetBar();
@@ -6123,7 +6123,7 @@ function renderSplitSlot(slotIdx, { forceScroll = false, metaOnly = false } = {}
     avatarEl.textContent = isOmo ? "Om" : isShell ? "$_" : ">_";
     avatarEl.setAttribute("style", avatarStyle(st.color));
     const { name, model, task } = pane ? splitHerdrLabel(pane) : { name: cur.id, model: "", task: "" };
-    const convMeta = getTranscriptUsageMeta(pane);
+    const convMeta = getTranscriptUsageMeta(activePane);
     const convSuffix = convMeta ? ` · ${convMeta.turns}턴(${convMeta.pct}%)` : "";
     const baseModelText = model && task ? `${model} · ${task}` : model || task || (pane?.pane_id || cur.id);
     modelEl.textContent = `${baseModelText}${convSuffix}`;

@@ -215,3 +215,101 @@ def test_transcript_usage_checkpoint_and_fresh_screen(tmp_path: Path, monkeypatc
 
     active_screen = fresh_screen.replace(">\n", "> hello\n● Working on it\n>\n")
     assert agy_runner._is_fresh_agy_screen(active_screen) is False
+
+
+def test_new_conversation_keeps_reset_guard_and_skips_old_session_fallback(tmp_path: Path, monkeypatch) -> None:
+    import json
+    import sqlite3
+    from backend import agy_runner
+
+    old_sid = "conv-old-27turns"
+    logs_dir = tmp_path / "brain" / old_sid / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+    compact = logs_dir / "transcript.jsonl"
+    full = logs_dir / "transcript_full.jsonl"
+    lines = [json.dumps({"type": "USER_INPUT", "content": f"q{i}"}) for i in range(27)]
+    text = "\n".join(lines) + "\n"
+    compact.write_text(text, encoding="utf-8")
+    full.write_text(text, encoding="utf-8")
+
+    db_path = tmp_path / "conversation_summaries.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT,
+                workspace_uris TEXT,
+                status TEXT,
+                last_modified_time INTEGER,
+                title TEXT,
+                step_count INTEGER,
+                killed INTEGER
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (old_sid, json.dumps([str(tmp_path / "proj")]), "CASCADE_RUN_STATUS_IDLE", 1000, "Old Flow Music", 463, 0),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    agy_runner._PANE_RESET_SESSION.clear()
+    agy_runner._PANE_MAIN_SESSION_CACHE.clear()
+    agy_runner._PANE_COMPACT_BASELINE.clear()
+    agy_runner._PANE_FRESH_AGY_CACHE.clear()
+    agy_runner._TRANSCRIPT_USAGE_CACHE.clear()
+
+    # Repeated /new calls (second call with empty old_session_id) must preserve the reset guard.
+    agy_runner.mark_pane_new_conversation("w3:p1", old_sid)
+    assert agy_runner._PANE_RESET_SESSION.get("w3:p1") == old_sid
+    agy_runner.mark_pane_new_conversation("w3:p1", "")
+    assert agy_runner._PANE_RESET_SESSION.get("w3:p1") == old_sid
+
+    class _FakeProc:
+        def __init__(self, stdout: str) -> None:
+            self.returncode = 0
+            self.stdout = stdout
+            self.stderr = ""
+
+    def _fake_subproc_run(cmd, **kwargs):
+        if "pane" in cmd and "list" in cmd:
+            return _FakeProc(
+                json.dumps(
+                    {
+                        "result": {
+                            "panes": [
+                                {
+                                    "pane_id": "w3:p1",
+                                    "agent": "agy",
+                                    "agent_status": "idle",
+                                    "title": "What Is Your Project",
+                                    "cwd": str(tmp_path / "proj"),
+                                    "tab_id": "w3",
+                                }
+                            ]
+                        }
+                    }
+                )
+            )
+        return _FakeProc(json.dumps({"result": {}}))
+
+    monkeypatch.setattr(agy_runner.subprocess, "run", _fake_subproc_run)
+    monkeypatch.setattr(agy_runner, "_is_herdr_pane_fresh_agy", lambda pane_id, ttl_sec=4.0: False)
+    monkeypatch.setattr(agy_runner, "detect_herdr_pane_model", lambda *a, **kw: "Gemini 4 Hydrogen")
+
+    panes = agy_runner._fetch_herdr_scope_panes(machine="", tab_order_base=0, brain_dir=tmp_path / "brain")
+    assert len(panes) == 1
+    assert panes[0]["session_id"] == ""
+    assert panes[0]["transcript_usage"]["user_turns"] == 0
+    assert panes[0]["transcript_usage"]["level"] == "ok"
+
+    # Even if reset guard is cleared (e.g. server restart), "What Is Your Project" must not bind old session.
+    agy_runner._PANE_RESET_SESSION.clear()
+    panes_after_restart = agy_runner._fetch_herdr_scope_panes(machine="", tab_order_base=0, brain_dir=tmp_path / "brain")
+    assert len(panes_after_restart) == 1
+    assert panes_after_restart[0]["session_id"] == ""
+    assert panes_after_restart[0]["transcript_usage"]["user_turns"] == 0
+    assert panes_after_restart[0]["transcript_usage"]["level"] == "ok"
