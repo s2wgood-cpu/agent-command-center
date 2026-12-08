@@ -4348,7 +4348,11 @@ async function runHerdrSlash(command, targetPaneId = null) {
         startTerminalLive(pane.pane_id);
       }
     } else {
-      if (baseCmd === "/new") {
+      if (baseCmd === "/new" || baseCmd === "/clear") {
+        pane.transcript_usage = { user_turns: 0, steps: 0, full_kb: 0, pct: 0, level: "ok", recommended_action: "" };
+        syncStageHeader();
+        renderSidebar();
+        renderOverviewWall();
         await loadHerdrHistory(pane.pane_id);
       }
       const feed = $("#chat-feed");

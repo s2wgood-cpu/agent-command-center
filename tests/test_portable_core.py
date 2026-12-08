@@ -121,3 +121,41 @@ def test_transcript_usage_thresholds(tmp_path: Path, monkeypatch) -> None:
     assert u_crit["level"] == "critical"
     assert u_crit["recommended_action"] == "new"
     assert u_crit["pct"] == 100
+
+
+def test_transcript_usage_reset_and_compact_baseline(tmp_path: Path, monkeypatch) -> None:
+    import json
+    from backend import agy_runner
+
+    sid = "conv-reset-456"
+    logs_dir = tmp_path / sid / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+    compact = logs_dir / "transcript.jsonl"
+    full = logs_dir / "transcript_full.jsonl"
+
+    monkeypatch.setattr(agy_runner, "TRANSCRIPT_WARN_TURNS", 3)
+    monkeypatch.setattr(agy_runner, "TRANSCRIPT_WARN_STEPS", 10)
+    monkeypatch.setattr(agy_runner, "TRANSCRIPT_WARN_KB", 10.0)
+    monkeypatch.setattr(agy_runner, "TRANSCRIPT_CRIT_TURNS", 5)
+    monkeypatch.setattr(agy_runner, "TRANSCRIPT_CRIT_STEPS", 20)
+    monkeypatch.setattr(agy_runner, "TRANSCRIPT_CRIT_KB", 20.0)
+    agy_runner._TRANSCRIPT_USAGE_CACHE.clear()
+    agy_runner._PANE_COMPACT_BASELINE.clear()
+    agy_runner._PANE_RESET_SESSION.clear()
+
+    lines = [json.dumps({"type": "USER_INPUT", "content": f"q{i}"}) for i in range(5)]
+    text = "\n".join(lines) + "\n"
+    compact.write_text(text, encoding="utf-8")
+    full.write_text(text, encoding="utf-8")
+
+    agy_runner.mark_pane_compacted("pane-1", sid, brain_dir=tmp_path)
+    comp_base = agy_runner._PANE_COMPACT_BASELINE.get("pane-1")
+    assert comp_base is not None
+    after_compact = agy_runner.get_transcript_usage(sid, brain_dir=tmp_path, baseline=comp_base[1:])
+    assert after_compact is not None
+    assert after_compact["user_turns"] == 0
+    assert after_compact["level"] == "ok"
+
+    agy_runner.mark_pane_new_conversation("pane-1", sid)
+    assert agy_runner._PANE_RESET_SESSION.get("pane-1") == sid
+    assert "pane-1" not in agy_runner._PANE_COMPACT_BASELINE

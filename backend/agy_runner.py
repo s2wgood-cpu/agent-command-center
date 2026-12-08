@@ -89,6 +89,8 @@ _PANE_LOCKS: dict[str, asyncio.Lock] = {}
 _MANUAL_INTERRUPT_TS: dict[str, float] = {}
 _SESSION_KIND_CACHE: dict[tuple[str, str], bool] = {}
 _PANE_MAIN_SESSION_CACHE: dict[str, str] = {}
+_PANE_RESET_SESSION: dict[str, str] = {}
+_PANE_COMPACT_BASELINE: dict[str, tuple[str, int, int, int]] = {}
 _TRANSCRIPT_USAGE_CACHE: dict[tuple[str, str], tuple[float, int, int, dict[str, Any]]] = {}
 
 TRANSCRIPT_WARN_TURNS = max(1, int(os.getenv("ACC_TRANSCRIPT_WARN_TURNS", "12") or 12))
@@ -99,7 +101,12 @@ TRANSCRIPT_CRIT_STEPS = max(TRANSCRIPT_WARN_STEPS, int(os.getenv("ACC_TRANSCRIPT
 TRANSCRIPT_CRIT_KB = max(TRANSCRIPT_WARN_KB, float(os.getenv("ACC_TRANSCRIPT_CRIT_KB", "800") or 800))
 
 
-def get_transcript_usage(session_id: str, *, brain_dir: Path | None = None) -> dict[str, Any] | None:
+def get_transcript_usage(
+    session_id: str,
+    *,
+    brain_dir: Path | None = None,
+    baseline: tuple[int, int, int] | None = None,
+) -> dict[str, Any] | None:
     """Return cached conversation volume metrics and threshold level for a local `agy` transcript."""
     if not session_id:
         return None
@@ -120,27 +127,37 @@ def get_transcript_usage(session_id: str, *, brain_dir: Path | None = None) -> d
     cache_key = (str(base), session_id)
     cached = _TRANSCRIPT_USAGE_CACHE.get(cache_key)
     if cached and cached[0] == mtime and cached[1] == compact_bytes and cached[2] == full_bytes:
-        return dict(cached[3])
+        raw_metrics = dict(cached[3])
+    else:
+        steps = 0
+        user_turns = 0
+        try:
+            with compact_path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    steps += 1
+                    if "USER_INPUT" in line:
+                        try:
+                            obj = json.loads(line)
+                            if isinstance(obj, dict) and obj.get("type") == "USER_INPUT":
+                                user_turns += 1
+                        except json.JSONDecodeError:
+                            pass
+        except OSError:
+            return None
+        raw_metrics = {
+            "user_turns": user_turns,
+            "steps": steps,
+            "full_bytes": full_bytes,
+        }
+        _TRANSCRIPT_USAGE_CACHE[cache_key] = (mtime, compact_bytes, full_bytes, raw_metrics)
 
-    steps = 0
-    user_turns = 0
-    try:
-        with compact_path.open("r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                if not line.strip():
-                    continue
-                steps += 1
-                if "USER_INPUT" in line:
-                    try:
-                        obj = json.loads(line)
-                        if isinstance(obj, dict) and obj.get("type") == "USER_INPUT":
-                            user_turns += 1
-                    except json.JSONDecodeError:
-                        pass
-    except OSError:
-        return None
-
-    full_kb = round(full_bytes / 1024.0, 1)
+    base_turns, base_steps, base_bytes = baseline or (0, 0, 0)
+    user_turns = max(0, int(raw_metrics["user_turns"]) - base_turns)
+    steps = max(0, int(raw_metrics["steps"]) - base_steps)
+    eff_bytes = max(0, int(raw_metrics["full_bytes"]) - base_bytes)
+    full_kb = round(eff_bytes / 1024.0, 1)
     if user_turns >= TRANSCRIPT_CRIT_TURNS or steps >= TRANSCRIPT_CRIT_STEPS or full_kb >= TRANSCRIPT_CRIT_KB:
         level = "critical"
         recommended_action = "new"
@@ -156,7 +173,7 @@ def get_transcript_usage(session_id: str, *, brain_dir: Path | None = None) -> d
         steps / TRANSCRIPT_CRIT_STEPS,
         full_kb / TRANSCRIPT_CRIT_KB,
     )
-    result: dict[str, Any] = {
+    return {
         "user_turns": user_turns,
         "steps": steps,
         "full_kb": full_kb,
@@ -172,8 +189,41 @@ def get_transcript_usage(session_id: str, *, brain_dir: Path | None = None) -> d
             "crit_kb": TRANSCRIPT_CRIT_KB,
         },
     }
-    _TRANSCRIPT_USAGE_CACHE[cache_key] = (mtime, compact_bytes, full_bytes, result)
-    return dict(result)
+
+
+def mark_pane_new_conversation(pane_id: str, old_session_id: str = "") -> None:
+    """Clear cached session/threshold state when `/new` or `/clear` is run on a pane."""
+    if not pane_id:
+        return
+    prev = old_session_id or _PANE_MAIN_SESSION_CACHE.pop(pane_id, "")
+    _PANE_MAIN_SESSION_CACHE.pop(pane_id, None)
+    _PANE_COMPACT_BASELINE.pop(pane_id, None)
+    if prev:
+        _PANE_RESET_SESSION[pane_id] = prev
+    else:
+        _PANE_RESET_SESSION.pop(pane_id, None)
+
+
+def mark_pane_compacted(pane_id: str, session_id: str, *, brain_dir: Path | None = None) -> None:
+    """Record current transcript volume as baseline after `/compact` completes."""
+    if not pane_id or not session_id:
+        return
+    usage = get_transcript_usage(session_id, brain_dir=brain_dir)
+    if not usage:
+        return
+    base = brain_dir or BRAIN_DIR
+    full_path = base / session_id / ".system_generated" / "logs" / "transcript_full.jsonl"
+    compact_path = base / session_id / ".system_generated" / "logs" / "transcript.jsonl"
+    try:
+        full_bytes = int(full_path.stat().st_size) if full_path.exists() else int(compact_path.stat().st_size)
+    except OSError:
+        full_bytes = int(round(float(usage.get("full_kb", 0.0)) * 1024))
+    _PANE_COMPACT_BASELINE[pane_id] = (
+        session_id,
+        int(usage.get("user_turns", 0)),
+        int(usage.get("steps", 0)),
+        full_bytes,
+    )
 
 
 def is_subagent_transcript(session_id: str, *, brain_dir: Path | None = None) -> bool:
@@ -1814,6 +1864,14 @@ def _fetch_herdr_scope_panes(
                 session_id = matched_sid
                 if not task_title and matched_title:
                     task_title = matched_title
+
+        reset_old_sid = _PANE_RESET_SESSION.get(pane_id, "")
+        if reset_old_sid:
+            if session_id == reset_old_sid:
+                session_id = ""
+            elif session_id:
+                _PANE_RESET_SESSION.pop(pane_id, None)
+
         pending_question: dict[str, Any] | None = None
         task_steps: dict[str, Any] | None = None
         transcript_usage: dict[str, Any] | None = None
@@ -1863,11 +1921,29 @@ def _fetch_herdr_scope_panes(
                         pending_question = detect_pending_ask_question(session_id, brain_dir=base_brain)
                     if is_turn_active:
                         task_steps = detect_active_task_steps(session_id, brain_dir=base_brain)
-                    transcript_usage = get_transcript_usage(session_id, brain_dir=base_brain)
+                    comp_base = _PANE_COMPACT_BASELINE.get(pane_id)
+                    if comp_base and comp_base[0] != session_id:
+                        _PANE_COMPACT_BASELINE.pop(pane_id, None)
+                        comp_base = None
+                    transcript_usage = get_transcript_usage(
+                        session_id,
+                        brain_dir=base_brain,
+                        baseline=comp_base[1:] if comp_base else None,
+                    )
             elif agent_kind == "agy" and raw_agent_status == "blocked":
                 pending_question = detect_terminal_approval_prompt(pane_id)
-        elif agent_kind == "agy" and raw_agent_status == "blocked":
-            pending_question = detect_terminal_approval_prompt(pane_id)
+        elif agent_kind == "agy":
+            if raw_agent_status == "blocked":
+                pending_question = detect_terminal_approval_prompt(pane_id)
+            if pane_id in _PANE_RESET_SESSION:
+                transcript_usage = {
+                    "user_turns": 0,
+                    "steps": 0,
+                    "full_kb": 0.0,
+                    "pct": 0,
+                    "level": "ok",
+                    "recommended_action": "",
+                }
         if not pane_account and agent_kind == "agy":
             m_acc = re.match(r"^\[([^\]]+)\]\s*agy$", raw_title.strip(), re.IGNORECASE)
             if m_acc:
@@ -3044,6 +3120,8 @@ async def run_herdr_slash_command(
                     "error": err_snippet or "대화 압축에 실패했습니다.",
                     "screen_text": after_screen,
                 }
+            if not machine and session_id:
+                mark_pane_compacted(pane_id, session_id)
             return {
                 "ok": True,
                 "pane_id": pane_id,
@@ -3159,7 +3237,7 @@ async def run_herdr_slash_command(
 
         if cmd in {"/new", "/clear"}:
             invalidate_pane_model_cache(pane_id)
-            _PANE_MAIN_SESSION_CACHE.pop(pane_id, None)
+            mark_pane_new_conversation(pane_id, session_id)
             if machine:
                 _REMOTE_PANES_CACHE.pop(machine, None)
                 _REMOTE_SESSION_CACHE.pop(machine, None)
