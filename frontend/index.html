@@ -15,7 +15,7 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
-  <link rel="stylesheet" href="/static/styles.css?v=portable-v5">
+  <link rel="stylesheet" href="/static/styles.css?v=portable-v6">
 </head>
 <body>
   <div class="app-shell">
@@ -127,6 +127,7 @@
           </div>
 
           <div class="stage-actions">
+            <span id="conv-usage-pill" class="conv-usage-pill" hidden></span>
             <button type="button" id="btn-switch-account" class="btn btn-ghost btn-sm" title="이 터미널의 계정을 바꾸고 대화는 그대로 이어가기" hidden>계정 전환</button>
             <button type="button" id="btn-stop-herdr" class="btn btn-danger-soft btn-sm" title="작업 중단 (Esc 1회 전송)" hidden>중단</button>
             <button type="button" id="btn-view-terminal" class="btn btn-quiet btn-sm" hidden>터미널 보기</button>
@@ -153,6 +154,18 @@
             <line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>
           </svg>
           <span><strong id="auth-banner-agent"></strong> 인증이 필요합니다. 터미널 또는 계정 설정을 확인한 뒤 더보기 → 상태 실사를 실행하세요.</span>
+        </div>
+
+        <div id="conv-threshold-banner" class="conv-threshold-banner" hidden>
+          <div class="conv-threshold-copy">
+            <span id="conv-threshold-badge" class="conv-threshold-badge">대화량 주의</span>
+            <span id="conv-threshold-text" class="conv-threshold-text"></span>
+          </div>
+          <div class="conv-threshold-actions">
+            <button type="button" id="btn-conv-compact" class="btn btn-quiet btn-sm">/compact</button>
+            <button type="button" id="btn-conv-new" class="btn btn-quiet btn-sm">새 대화 (/new)</button>
+            <button type="button" id="btn-conv-dismiss" class="icon-btn conv-threshold-close" aria-label="알림 닫기" title="이 임계치 알림 닫기">✕</button>
+          </div>
         </div>
 
         <section id="overview-wall" class="overview-wall scroller" aria-label="전체 실시간 관제 월" hidden></section>
@@ -549,6 +562,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="/static/app.js?v=portable-v5"></script>
+  <script type="module" src="/static/app.js?v=portable-v6"></script>
 </body>
 </html>

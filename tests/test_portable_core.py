@@ -74,3 +74,50 @@ def test_frontend_js_syntax() -> None:
         text=True,
     )
     assert res.returncode == 0, res.stderr
+
+
+def test_transcript_usage_thresholds(tmp_path: Path, monkeypatch) -> None:
+    import json
+    from backend import agy_runner
+
+    sid = "conv-test-123"
+    logs_dir = tmp_path / sid / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+    compact = logs_dir / "transcript.jsonl"
+    full = logs_dir / "transcript_full.jsonl"
+
+    monkeypatch.setattr(agy_runner, "TRANSCRIPT_WARN_TURNS", 3)
+    monkeypatch.setattr(agy_runner, "TRANSCRIPT_WARN_STEPS", 10)
+    monkeypatch.setattr(agy_runner, "TRANSCRIPT_WARN_KB", 10.0)
+    monkeypatch.setattr(agy_runner, "TRANSCRIPT_CRIT_TURNS", 5)
+    monkeypatch.setattr(agy_runner, "TRANSCRIPT_CRIT_STEPS", 20)
+    monkeypatch.setattr(agy_runner, "TRANSCRIPT_CRIT_KB", 20.0)
+    agy_runner._TRANSCRIPT_USAGE_CACHE.clear()
+
+    def write_steps(user_turns: int, extra_steps: int) -> None:
+        lines = [json.dumps({"type": "USER_INPUT", "content": f"q{i}"}) for i in range(user_turns)]
+        lines.extend(json.dumps({"type": "PLANNER_RESPONSE", "content": f"a{i}"}) for i in range(extra_steps))
+        text = "\n".join(lines) + "\n"
+        compact.write_text(text, encoding="utf-8")
+        full.write_text(text, encoding="utf-8")
+
+    write_steps(2, 2)
+    u_ok = agy_runner.get_transcript_usage(sid, brain_dir=tmp_path)
+    assert u_ok is not None
+    assert u_ok["user_turns"] == 2
+    assert u_ok["steps"] == 4
+    assert u_ok["level"] == "ok"
+    assert u_ok["recommended_action"] == ""
+
+    write_steps(3, 2)
+    u_warn = agy_runner.get_transcript_usage(sid, brain_dir=tmp_path)
+    assert u_warn is not None
+    assert u_warn["level"] == "warn"
+    assert u_warn["recommended_action"] == "compact"
+
+    write_steps(5, 2)
+    u_crit = agy_runner.get_transcript_usage(sid, brain_dir=tmp_path)
+    assert u_crit is not None
+    assert u_crit["level"] == "critical"
+    assert u_crit["recommended_action"] == "new"
+    assert u_crit["pct"] == 100

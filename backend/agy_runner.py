@@ -89,6 +89,91 @@ _PANE_LOCKS: dict[str, asyncio.Lock] = {}
 _MANUAL_INTERRUPT_TS: dict[str, float] = {}
 _SESSION_KIND_CACHE: dict[tuple[str, str], bool] = {}
 _PANE_MAIN_SESSION_CACHE: dict[str, str] = {}
+_TRANSCRIPT_USAGE_CACHE: dict[tuple[str, str], tuple[float, int, int, dict[str, Any]]] = {}
+
+TRANSCRIPT_WARN_TURNS = max(1, int(os.getenv("ACC_TRANSCRIPT_WARN_TURNS", "12") or 12))
+TRANSCRIPT_WARN_STEPS = max(1, int(os.getenv("ACC_TRANSCRIPT_WARN_STEPS", "120") or 120))
+TRANSCRIPT_WARN_KB = max(1.0, float(os.getenv("ACC_TRANSCRIPT_WARN_KB", "400") or 400))
+TRANSCRIPT_CRIT_TURNS = max(TRANSCRIPT_WARN_TURNS, int(os.getenv("ACC_TRANSCRIPT_CRIT_TURNS", "20") or 20))
+TRANSCRIPT_CRIT_STEPS = max(TRANSCRIPT_WARN_STEPS, int(os.getenv("ACC_TRANSCRIPT_CRIT_STEPS", "220") or 220))
+TRANSCRIPT_CRIT_KB = max(TRANSCRIPT_WARN_KB, float(os.getenv("ACC_TRANSCRIPT_CRIT_KB", "800") or 800))
+
+
+def get_transcript_usage(session_id: str, *, brain_dir: Path | None = None) -> dict[str, Any] | None:
+    """Return cached conversation volume metrics and threshold level for a local `agy` transcript."""
+    if not session_id:
+        return None
+    base = brain_dir or BRAIN_DIR
+    logs_dir = base / session_id / ".system_generated" / "logs"
+    compact_path = logs_dir / "transcript.jsonl"
+    full_path = logs_dir / "transcript_full.jsonl"
+    try:
+        if not compact_path.exists():
+            return None
+        c_stat = compact_path.stat()
+        mtime = float(c_stat.st_mtime)
+        compact_bytes = int(c_stat.st_size)
+        full_bytes = int(full_path.stat().st_size) if full_path.exists() else compact_bytes
+    except OSError:
+        return None
+
+    cache_key = (str(base), session_id)
+    cached = _TRANSCRIPT_USAGE_CACHE.get(cache_key)
+    if cached and cached[0] == mtime and cached[1] == compact_bytes and cached[2] == full_bytes:
+        return dict(cached[3])
+
+    steps = 0
+    user_turns = 0
+    try:
+        with compact_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                steps += 1
+                if "USER_INPUT" in line:
+                    try:
+                        obj = json.loads(line)
+                        if isinstance(obj, dict) and obj.get("type") == "USER_INPUT":
+                            user_turns += 1
+                    except json.JSONDecodeError:
+                        pass
+    except OSError:
+        return None
+
+    full_kb = round(full_bytes / 1024.0, 1)
+    if user_turns >= TRANSCRIPT_CRIT_TURNS or steps >= TRANSCRIPT_CRIT_STEPS or full_kb >= TRANSCRIPT_CRIT_KB:
+        level = "critical"
+        recommended_action = "new"
+    elif user_turns >= TRANSCRIPT_WARN_TURNS or steps >= TRANSCRIPT_WARN_STEPS or full_kb >= TRANSCRIPT_WARN_KB:
+        level = "warn"
+        recommended_action = "compact"
+    else:
+        level = "ok"
+        recommended_action = ""
+
+    ratio = max(
+        user_turns / TRANSCRIPT_CRIT_TURNS,
+        steps / TRANSCRIPT_CRIT_STEPS,
+        full_kb / TRANSCRIPT_CRIT_KB,
+    )
+    result: dict[str, Any] = {
+        "user_turns": user_turns,
+        "steps": steps,
+        "full_kb": full_kb,
+        "pct": min(100, int(round(ratio * 100))),
+        "level": level,
+        "recommended_action": recommended_action,
+        "thresholds": {
+            "warn_turns": TRANSCRIPT_WARN_TURNS,
+            "warn_steps": TRANSCRIPT_WARN_STEPS,
+            "warn_kb": TRANSCRIPT_WARN_KB,
+            "crit_turns": TRANSCRIPT_CRIT_TURNS,
+            "crit_steps": TRANSCRIPT_CRIT_STEPS,
+            "crit_kb": TRANSCRIPT_CRIT_KB,
+        },
+    }
+    _TRANSCRIPT_USAGE_CACHE[cache_key] = (mtime, compact_bytes, full_bytes, result)
+    return dict(result)
 
 
 def is_subagent_transcript(session_id: str, *, brain_dir: Path | None = None) -> bool:
@@ -1731,6 +1816,7 @@ def _fetch_herdr_scope_panes(
                     task_title = matched_title
         pending_question: dict[str, Any] | None = None
         task_steps: dict[str, Any] | None = None
+        transcript_usage: dict[str, Any] | None = None
         pane_account = ""
         pane_account_email = ""
         if machine:
@@ -1777,6 +1863,7 @@ def _fetch_herdr_scope_panes(
                         pending_question = detect_pending_ask_question(session_id, brain_dir=base_brain)
                     if is_turn_active:
                         task_steps = detect_active_task_steps(session_id, brain_dir=base_brain)
+                    transcript_usage = get_transcript_usage(session_id, brain_dir=base_brain)
             elif agent_kind == "agy" and raw_agent_status == "blocked":
                 pending_question = detect_terminal_approval_prompt(pane_id)
         elif agent_kind == "agy" and raw_agent_status == "blocked":
@@ -1844,6 +1931,7 @@ def _fetch_herdr_scope_panes(
                 "focused": bool(ag.get("focused", False)),
                 "pending_question": pending_question,
                 "task_steps": task_steps,
+                "transcript_usage": transcript_usage,
             }
         )
     return out

@@ -135,6 +135,7 @@ const state = {
   herdrStepsExpanded: {},
   questionDrafts: {},
   terminalLive: { timer: null, paneId: "", paused: false, busy: false },
+  dismissedConvThresholds: {},
 };
 
 const MODE_LABELS = {
@@ -1054,6 +1055,64 @@ function findCockpitAccountForPane(pane) {
   return accounts.find((acc) => String(acc?.email || "").split("@")[0].toLowerCase() === rawToken) || null;
 }
 
+function getTranscriptUsageMeta(pane) {
+  const u = pane?.transcript_usage;
+  if (!u || typeof u !== "object") return null;
+  const turns = Number(u.user_turns || 0);
+  const steps = Number(u.steps || 0);
+  const fullKb = Number(u.full_kb || 0);
+  const pct = Number(u.pct || 0);
+  const level = String(u.level || "ok");
+  const action = String(u.recommended_action || "");
+  const cls = level === "critical" ? "is-crit" : level === "warn" ? "is-warn" : "";
+  const pillText = level === "critical"
+    ? `새 대화 권장 · ${turns}턴 (${pct}%)`
+    : level === "warn"
+    ? `압축 권장 · ${turns}턴 (${pct}%)`
+    : `대화 ${turns}턴 · ${pct}%`;
+  const tooltip = `대화량 ${turns}턴 · ${steps}스텝 · ${fullKb}KB (임계치 ${pct}%)`;
+  return { turns, steps, fullKb, pct, level, action, cls, pillText, tooltip };
+}
+
+function getSidebarConvBadgeHtml(pane) {
+  const meta = getTranscriptUsageMeta(pane);
+  if (!meta || meta.level === "ok") return "";
+  const label = meta.level === "critical" ? "새대화" : "압축";
+  return `<span class="sidebar-conv-badge ${meta.cls}" title="${escapeHtml(meta.tooltip)}">${label}</span>`;
+}
+
+function renderConvThresholdBanner(pane) {
+  const banner = $("#conv-threshold-banner");
+  if (!banner) return;
+  const meta = getTranscriptUsageMeta(pane);
+  if (!pane || !meta || meta.level === "ok") {
+    banner.hidden = true;
+    return;
+  }
+  const dismissKey = `${pane.pane_id}:${pane.session_id || ""}:${meta.level}`;
+  if (state.dismissedConvThresholds[dismissKey]) {
+    banner.hidden = true;
+    return;
+  }
+  banner.classList.toggle("is-crit", meta.level === "critical");
+  const badge = $("#conv-threshold-badge");
+  const text = $("#conv-threshold-text");
+  const compactBtn = $("#btn-conv-compact");
+  const newBtn = $("#btn-conv-new");
+  if (badge) {
+    badge.textContent = meta.level === "critical" ? "새 대화 권장" : "대화 압축 권장";
+  }
+  if (text) {
+    text.textContent = meta.level === "critical"
+      ? `대화량 ${meta.turns}턴 (${meta.steps}스텝 · ${meta.fullKb}KB) — 크레딧 절감을 위해 작업 마무리 후 새 대화(/new)를 권장합니다.`
+      : `대화량 ${meta.turns}턴 (${meta.steps}스텝 · ${meta.fullKb}KB) — 대화가 길어지고 있습니다. 진행 중이면 /compact를 권장합니다.`;
+  }
+  if (compactBtn) compactBtn.hidden = meta.level === "critical" ? false : false;
+  if (newBtn) newBtn.hidden = false;
+  banner.dataset.dismissKey = dismissKey;
+  banner.hidden = false;
+}
+
 function getSidebarQuotaBadgeHtml(pane) {
   const acc = findCockpitAccountForPane(pane);
   if (!acc) return "";
@@ -1379,6 +1438,7 @@ function renderSidebar() {
                   <span class="agent-name-row">
                     <span class="agent-name">${escapeHtml(name)}</span>
                     ${getSidebarQuotaBadgeHtml(p)}
+                    ${getSidebarConvBadgeHtml(p)}
                   </span>
                   ${subHtml}
                 </span>
@@ -1510,6 +1570,10 @@ function syncStageHeader() {
   const allowedSlash = cur.kind === "herdr" ? getAllowedSlashCommandsForPane(activePane) : [];
   const showHerdrSlash = allowedSlash.length > 0;
   $("#broadcast-bar").hidden = cur.kind !== "all";
+  const convPill = $("#conv-usage-pill");
+  if (convPill) convPill.hidden = true;
+  const convBanner = $("#conv-threshold-banner");
+  if (convBanner && cur.kind !== "herdr") convBanner.hidden = true;
   const swBtn = $("#btn-switch-account");
   if (swBtn) swBtn.hidden = !(cur.kind === "herdr" && activePane?.agent === "agy");
   const stopBtn = $("#btn-stop-herdr");
@@ -1553,6 +1617,19 @@ function syncStageHeader() {
     $("#btn-health-check").disabled = true;
     $("#btn-edit-active").disabled = true;
     $("#auth-banner").hidden = true;
+    const convMeta = getTranscriptUsageMeta(pane);
+    const convPill = $("#conv-usage-pill");
+    if (convPill) {
+      if (convMeta) {
+        convPill.className = `conv-usage-pill ${convMeta.cls}`.trim();
+        convPill.textContent = convMeta.pillText;
+        convPill.title = convMeta.tooltip;
+        convPill.hidden = false;
+      } else {
+        convPill.hidden = true;
+      }
+    }
+    renderConvThresholdBanner(pane);
     renderQuestionCard();
     renderStepsBar();
     syncComposerTargetBar();
@@ -1575,6 +1652,19 @@ function syncStageHeader() {
     $("#btn-health-check").disabled = true;
     $("#btn-edit-active").disabled = true;
     $("#auth-banner").hidden = true;
+    const convMeta = getTranscriptUsageMeta(pane);
+    const convPill = $("#conv-usage-pill");
+    if (convPill) {
+      if (convMeta) {
+        convPill.className = `conv-usage-pill ${convMeta.cls}`.trim();
+        convPill.textContent = convMeta.pillText;
+        convPill.title = convMeta.tooltip;
+        convPill.hidden = false;
+      } else {
+        convPill.hidden = true;
+      }
+    }
+    renderConvThresholdBanner(pane);
     renderQuestionCard();
     renderStepsBar();
     syncComposerTargetBar();
@@ -4296,6 +4386,14 @@ $("#btn-cmd-model").addEventListener("click", () => runHerdrSlash("/model"));
 $("#btn-cmd-efforts")?.addEventListener("click", () => runHerdrSlash("/efforts"));
 $("#btn-cmd-compact")?.addEventListener("click", () => runHerdrSlash("/compact"));
 $("#btn-cmd-new")?.addEventListener("click", () => runHerdrSlash("/new"));
+$("#btn-conv-compact")?.addEventListener("click", () => runHerdrSlash("/compact"));
+$("#btn-conv-new")?.addEventListener("click", () => runHerdrSlash("/new"));
+$("#btn-conv-dismiss")?.addEventListener("click", () => {
+  const banner = $("#conv-threshold-banner");
+  const key = banner?.dataset?.dismissKey;
+  if (key) state.dismissedConvThresholds[key] = true;
+  if (banner) banner.hidden = true;
+});
 
 $("#btn-new-conv").addEventListener("click", () => {
   const cur = parseChannel(state.activeChannel);
@@ -5300,8 +5398,11 @@ function renderOverviewWall() {
     const preview = getHerdrPreviewText(p);
     const cardToneCls = isAttention(p) ? "is-attention" : isWorking(p) ? "is-working" : p.agent_status === "done" ? "is-done" : "";
 
+    const convMeta = getTranscriptUsageMeta(p);
     const alertHtml = pq
       ? `<div class="ov-alert-pill">${pq.kind === "approval" ? "⚠️ 실행 승인 대기 중" : "⚡ 선택 질문 대기 중"}</div>`
+      : convMeta && convMeta.level !== "ok"
+      ? `<div class="ov-alert-pill ${convMeta.cls}" title="${escapeHtml(convMeta.tooltip)}">${convMeta.level === "critical" ? "🔥" : "💬"} ${escapeHtml(convMeta.pillText)}</div>`
       : "";
     const stepHtml = !pq && isWorking(p) && stepData?.steps?.length
       ? `<div class="ov-step-row">● ${Number(stepData.done ?? 0)}/${Number(stepData.total ?? stepData.steps.length)} · ${escapeHtml(stepData.current || "진행 중")}</div>`
@@ -6018,7 +6119,11 @@ function renderSplitSlot(slotIdx, { forceScroll = false, metaOnly = false } = {}
     avatarEl.textContent = isOmo ? "Om" : isShell ? "$_" : ">_";
     avatarEl.setAttribute("style", avatarStyle(st.color));
     const { name, model, task } = pane ? splitHerdrLabel(pane) : { name: cur.id, model: "", task: "" };
-    modelEl.textContent = model && task ? `${model} · ${task}` : model || task || (pane?.pane_id || cur.id);
+    const convMeta = getTranscriptUsageMeta(pane);
+    const convSuffix = convMeta ? ` · ${convMeta.turns}턴(${convMeta.pct}%)` : "";
+    const baseModelText = model && task ? `${model} · ${task}` : model || task || (pane?.pane_id || cur.id);
+    modelEl.textContent = `${baseModelText}${convSuffix}`;
+    modelEl.title = convMeta ? `${baseModelText} · ${convMeta.tooltip}` : baseModelText;
     tagEl.className = `agent-tag split-status-tag ${st.cls}`;
     tagEl.textContent = st.label;
     if (stopBtn) stopBtn.hidden = !isHerdrPaneBusy(pane, chKey);
