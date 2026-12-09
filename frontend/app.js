@@ -2676,7 +2676,20 @@ function renderFileDialogBody() {
   $("#file-dialog-meta").textContent = `${data.path || data.rel_path || ""}${sizePart}${truncPart}`;
 
   if (data.kind === "image" && data.raw_url) {
-    mediaEl.innerHTML = `<img src="${escapeHtml(data.raw_url)}" alt="${escapeHtml(data.name || "image")}">`;
+    const g = Array.isArray(state.fileViewer?.gallery) ? state.fileViewer.gallery : [];
+    const idx = Number(state.fileViewer?.galleryIndex ?? -1);
+    if (g.length > 1 && idx >= 0) {
+      mediaEl.innerHTML = `
+        <div class="file-media-stage">
+          <button type="button" class="gallery-nav-btn is-prev" data-gallery-step="-1" aria-label="이전 사진" title="이전 사진 (←)">‹</button>
+          <img src="${escapeHtml(data.raw_url)}" alt="${escapeHtml(data.name || "image")}" draggable="false">
+          <button type="button" class="gallery-nav-btn is-next" data-gallery-step="1" aria-label="다음 사진" title="다음 사진 (→)">›</button>
+          <div class="gallery-counter">${idx + 1} / ${g.length}</div>
+        </div>
+      `;
+    } else {
+      mediaEl.innerHTML = `<img src="${escapeHtml(data.raw_url)}" alt="${escapeHtml(data.name || "image")}" draggable="false">`;
+    }
     mediaEl.hidden = false;
     return;
   }
@@ -2720,11 +2733,72 @@ async function openFileViewer(relPath) {
   $("#file-dialog").showModal();
 }
 
-function openRemoteImageViewer(url, title = "피클 이미지") {
+function collectChatGallery(triggerEl) {
+  const container = triggerEl?.closest?.("#chat-inner, .split-chat-inner, #file-dialog-md");
+  if (!container) return { gallery: [], galleryIndex: -1 };
+  const nodes = [
+    ...container.querySelectorAll("[data-remote-img-url], .inline-img-btn[data-file-path], .msg-att-thumb[data-file-path]"),
+  ];
+  const gallery = nodes.map((node) => {
+    if (node.dataset.remoteImgUrl) {
+      const url = String(node.dataset.remoteImgUrl).replace(/&amp;/g, "&");
+      return {
+        url,
+        name: node.dataset.remoteImgAlt || node.getAttribute("title") || "피클 이미지",
+        path: url,
+        download_url: url,
+      };
+    }
+    const clean = node.dataset.filePath || "";
+    const url = `/api/files/raw?path=${encodeURIComponent(clean)}`;
+    return {
+      url,
+      name: node.getAttribute("title") || clean.split("/").pop() || "이미지",
+      path: clean,
+      download_url: `${url}&download=1`,
+    };
+  });
+  return { gallery, galleryIndex: nodes.indexOf(triggerEl) };
+}
+
+function preloadGalleryNeighbors(gallery, idx) {
+  if (!Array.isArray(gallery) || gallery.length <= 1 || idx < 0) return;
+  for (const offset of [-1, 1]) {
+    const target = gallery[(idx + offset + gallery.length) % gallery.length];
+    if (target?.url) {
+      const im = new Image();
+      im.src = target.url;
+    }
+  }
+}
+
+function stepFileViewerGallery(delta) {
+  const g = state.fileViewer?.gallery;
+  if (!Array.isArray(g) || g.length <= 1) return;
+  const nextIdx = (Number(state.fileViewer.galleryIndex || 0) + delta + g.length) % g.length;
+  const item = g[nextIdx];
+  if (!item) return;
+  state.fileViewer.galleryIndex = nextIdx;
+  state.fileViewer.data = {
+    kind: "image",
+    name: item.name,
+    path: item.path,
+    raw_url: item.url,
+    download_url: item.download_url,
+  };
+  $("#file-dialog-title").textContent = item.name || "이미지";
+  renderFileDialogBody();
+  preloadGalleryNeighbors(g, nextIdx);
+}
+
+function openRemoteImageViewer(url, title = "피클 이미지", triggerEl = null) {
   if (!url) return;
   const cleanUrl = String(url).replace(/&amp;/g, "&");
+  const { gallery, galleryIndex } = triggerEl ? collectChatGallery(triggerEl) : { gallery: [], galleryIndex: -1 };
   state.fileViewer = {
     rawMode: false,
+    gallery,
+    galleryIndex,
     data: {
       kind: "image",
       name: title || "피클 이미지",
@@ -2735,10 +2809,11 @@ function openRemoteImageViewer(url, title = "피클 이미지") {
   };
   $("#file-dialog-title").textContent = title || "피클 이미지";
   renderFileDialogBody();
+  preloadGalleryNeighbors(gallery, galleryIndex);
   $("#file-dialog").showModal();
 }
 
-async function openLocalFileViewer(absPath) {
+async function openLocalFileViewer(absPath, triggerEl = null) {
   try {
     const data = await api(`/api/files/view?path=${encodeURIComponent(absPath)}`);
     if (data.raw_url && (data.kind === "binary" || DIRECT_DOWNLOAD_EXT_RE.test(data.name || absPath))) {
@@ -2746,9 +2821,13 @@ async function openLocalFileViewer(absPath) {
       triggerFileDownload(dlUrl, data.name || "");
       return;
     }
-    state.fileViewer = { rawMode: false, data };
+    const { gallery, galleryIndex } = (data.kind === "image" && triggerEl)
+      ? collectChatGallery(triggerEl)
+      : { gallery: [], galleryIndex: -1 };
+    state.fileViewer = { rawMode: false, gallery, galleryIndex, data };
     $("#file-dialog-title").textContent = data.name || "파일 보기";
     renderFileDialogBody();
+    preloadGalleryNeighbors(gallery, galleryIndex);
     $("#file-dialog").showModal();
   } catch (err) {
     alert(`파일 열기 실패: ${err.message}`);
@@ -3734,21 +3813,56 @@ $("#chat-inner").addEventListener("click", (e) => {
   const remoteImgBtn = e.target.closest("[data-remote-img-url]");
   if (remoteImgBtn) {
     e.stopPropagation();
-    openRemoteImageViewer(remoteImgBtn.dataset.remoteImgUrl, remoteImgBtn.dataset.remoteImgAlt);
+    openRemoteImageViewer(remoteImgBtn.dataset.remoteImgUrl, remoteImgBtn.dataset.remoteImgAlt, remoteImgBtn);
     return;
   }
   const target = e.target.closest("[data-file-path]");
-  if (target) openLocalFileViewer(target.dataset.filePath);
+  if (target) openLocalFileViewer(target.dataset.filePath, target);
 });
 $("#file-dialog-md").addEventListener("click", (e) => {
   const remoteImgBtn = e.target.closest("[data-remote-img-url]");
   if (remoteImgBtn) {
     e.stopPropagation();
-    openRemoteImageViewer(remoteImgBtn.dataset.remoteImgUrl, remoteImgBtn.dataset.remoteImgAlt);
+    openRemoteImageViewer(remoteImgBtn.dataset.remoteImgUrl, remoteImgBtn.dataset.remoteImgAlt, remoteImgBtn);
     return;
   }
   const target = e.target.closest("[data-file-path]");
-  if (target) openLocalFileViewer(target.dataset.filePath);
+  if (target) openLocalFileViewer(target.dataset.filePath, target);
+});
+$("#file-dialog-media")?.addEventListener("click", (e) => {
+  const stepBtn = e.target.closest("[data-gallery-step]");
+  if (stepBtn) {
+    e.stopPropagation();
+    stepFileViewerGallery(Number(stepBtn.dataset.galleryStep || 0));
+  }
+});
+let _galleryTouchStartX = 0;
+let _galleryTouchStartY = 0;
+$("#file-dialog-media")?.addEventListener("touchstart", (e) => {
+  if (e.touches.length === 1) {
+    _galleryTouchStartX = e.touches[0].clientX;
+    _galleryTouchStartY = e.touches[0].clientY;
+  }
+}, { passive: true });
+$("#file-dialog-media")?.addEventListener("touchend", (e) => {
+  if (e.changedTouches.length !== 1 || !state.fileViewer?.gallery?.length) return;
+  const dx = e.changedTouches[0].clientX - _galleryTouchStartX;
+  const dy = e.changedTouches[0].clientY - _galleryTouchStartY;
+  if (Math.abs(dx) >= 42 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+    stepFileViewerGallery(dx < 0 ? 1 : -1);
+  }
+}, { passive: true });
+document.addEventListener("keydown", (e) => {
+  const fd = $("#file-dialog");
+  if (fd?.open && state.fileViewer?.gallery?.length > 1) {
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      stepFileViewerGallery(-1);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      stepFileViewerGallery(1);
+    }
+  }
 });
 
 for (const btn of $$(".filter-chip")) {
@@ -6054,11 +6168,11 @@ function mountMultiStage() {
       const remoteImgBtn = e.target.closest("[data-remote-img-url]");
       if (remoteImgBtn) {
         e.stopPropagation();
-        openRemoteImageViewer(remoteImgBtn.dataset.remoteImgUrl, remoteImgBtn.dataset.remoteImgAlt);
+        openRemoteImageViewer(remoteImgBtn.dataset.remoteImgUrl, remoteImgBtn.dataset.remoteImgAlt, remoteImgBtn);
         return;
       }
       const target = e.target.closest("[data-file-path]");
-      if (target) openLocalFileViewer(target.dataset.filePath);
+      if (target) openLocalFileViewer(target.dataset.filePath, target);
     });
 
     for (const sBtn of paneEl.querySelectorAll(".split-slash-btn")) {

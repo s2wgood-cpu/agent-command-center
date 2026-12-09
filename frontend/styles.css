@@ -5423,3 +5423,54 @@ body.is-kbd-open .composer-wrap {
 .effort-pop-opt.is-active {
   background: var(--surface-alt);
 }
+
+
+/* === Lightbox Image Gallery === */
+.file-media-stage {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  touch-action: pan-y;
+}
+.gallery-nav-btn {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(0, 0, 0, 0.54);
+  color: #ffffff;
+  font-size: 24px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: 2;
+}
+.gallery-nav-btn:hover {
+  background: rgba(0, 0, 0, 0.78);
+}
+.gallery-nav-btn.is-prev {
+  left: 10px;
+}
+.gallery-nav-btn.is-next {
+  right: 10px;
+}
+.gallery-counter {
+  position: absolute;
+  bottom: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.58);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  pointer-events: none;
+}
