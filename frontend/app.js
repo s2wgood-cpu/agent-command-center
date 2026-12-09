@@ -6332,7 +6332,7 @@ function renderSplitSlot(slotIdx, { forceScroll = false, metaOnly = false } = {}
     avatarEl.textContent = isOmo ? "Om" : isShell ? "$_" : ">_";
     avatarEl.setAttribute("style", avatarStyle(st.color));
     const { name, model, task } = pane ? splitHerdrLabel(pane) : { name: cur.id, model: "", task: "" };
-    const convMeta = getTranscriptUsageMeta(activePane);
+    const convMeta = getTranscriptUsageMeta(pane);
     const convSuffix = convMeta ? ` · ${convMeta.turns}턴(${convMeta.pct}%)` : "";
     const baseModelText = model && task ? `${model} · ${task}` : model || task || (pane?.pane_id || cur.id);
     modelEl.textContent = `${baseModelText}${convSuffix}`;
