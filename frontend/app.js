@@ -6051,6 +6051,12 @@ function mountMultiStage() {
         openRelayDialog(shareRoomBtn.dataset.shareRoomCh, shareRoomBtn.dataset.shareRoomMsgId, { preferRoom: true });
         return;
       }
+      const remoteImgBtn = e.target.closest("[data-remote-img-url]");
+      if (remoteImgBtn) {
+        e.stopPropagation();
+        openRemoteImageViewer(remoteImgBtn.dataset.remoteImgUrl, remoteImgBtn.dataset.remoteImgAlt);
+        return;
+      }
       const target = e.target.closest("[data-file-path]");
       if (target) openLocalFileViewer(target.dataset.filePath);
     });
