@@ -18,7 +18,7 @@ from typing import Any
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .agy_runner import (
@@ -1159,6 +1159,27 @@ def create_app(
         info = runtime.pickle.session_info(agent_id)
         await runtime.ws.broadcast("pickle_login_updated", {"agent_id": agent_id, "session": info})
         return {"ok": True, "agent_id": agent_id, "session": info}
+
+    @app.get("/api/pickle/{agent_id}/attachment")
+    async def api_pickle_attachment(
+        agent_id: str,
+        path: str = Query(..., min_length=1),
+        thumb: bool = Query(False),
+    ):
+        ag = runtime.store.get_agent(agent_id)
+        if not ag:
+            raise HTTPException(status_code=404, detail="Agent not found")
+        try:
+            data, content_type = await runtime.pickle.fetch_attachment(agent_id, path, thumbnail=thumb)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"피클 이미지 조회 실패: {exc}")
+        return Response(
+            content=data,
+            media_type=content_type or "application/octet-stream",
+            headers={"Cache-Control": "private, max-age=3600"},
+        )
 
     # --- Group Rooms (Multi-Bot Chat) ---
 

@@ -185,3 +185,33 @@ def test_frontend_markup_and_no_duplicate_room_blocks() -> None:
 
     app_js = (root / "frontend" / "app.js").read_text("utf-8")
     assert app_js.count('avatar.textContent = "💬"') == 1
+
+
+def test_pickle_inline_images_and_attachment_proxy(tmp_path: Path, monkeypatch) -> None:
+    from backend.pickle_driver import rewrite_pickle_inline_images
+
+    rewritten = rewrite_pickle_inline_images(
+        "sample-bot",
+        "![대표](workdir/hero.png)",
+        {"workdir/hero.png": "attachments/2026-12-09/hero.png", "bad": "../secret.txt"},
+    )
+    assert "/api/pickle/sample-bot/attachment?path=attachments/2026-12-09/hero.png" in rewritten
+    assert "secret.txt" not in rewritten
+
+    app = server_mod.create_app(base_dir=tmp_path, enable_watcher=False)
+    monkeypatch.setattr(server_mod, "list_herdr_agents", lambda **_kw: [])
+    app.state.runtime.store.upsert_agent(
+        {"id": "sample-bot", "name": "Sample", "driver": "pickle_sse", "inbox_id": "sample-bot"}
+    )
+
+    async def fake_fetch(aid: str, rel_path: str, *, thumbnail: bool = False):
+        if ".." in rel_path:
+            raise ValueError("invalid path")
+        return (b"\x89PNG\r\n\x1a\n", "image/jpeg" if thumbnail else "image/png")
+
+    monkeypatch.setattr(app.state.runtime.pickle, "fetch_attachment", fake_fetch)
+    with TestClient(app) as client:
+        assert client.get("/api/pickle/sample-bot/attachment?path=../x").status_code == 400
+        r = client.get("/api/pickle/sample-bot/attachment?path=attachments/2026-12-09/hero.png&thumb=1")
+        assert r.status_code == 200
+        assert r.headers["content-type"].startswith("image/jpeg")

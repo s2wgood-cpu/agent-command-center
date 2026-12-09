@@ -261,6 +261,11 @@ function formatInlineMd(escapedLine) {
   });
   // Markdown images ![alt](path)
   s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, src) => {
+    const cleanSrc = String(src || "").replace(/&amp;/g, "&");
+    if (cleanSrc.startsWith("/api/pickle/") && cleanSrc.includes("/attachment?")) {
+      const thumbUrl = cleanSrc.includes("thumb=") ? cleanSrc : `${cleanSrc}&thumb=1`;
+      return `<button type="button" class="inline-img-btn" data-remote-img-url="${escapeHtml(cleanSrc)}" data-remote-img-alt="${escapeHtml(alt || "이미지")}" title="${alt || "클릭하여 원본 보기"}"><img src="${escapeHtml(thumbUrl)}" alt="${alt}" loading="lazy"></button>`;
+    }
     if (isLocalViewablePath(src)) {
       const clean = cleanLocalPathAttr(src);
       const rawUrl = `/api/files/raw?path=${encodeURIComponent(clean)}`;
@@ -2715,6 +2720,24 @@ async function openFileViewer(relPath) {
   $("#file-dialog").showModal();
 }
 
+function openRemoteImageViewer(url, title = "피클 이미지") {
+  if (!url) return;
+  const cleanUrl = String(url).replace(/&amp;/g, "&");
+  state.fileViewer = {
+    rawMode: false,
+    data: {
+      kind: "image",
+      name: title || "피클 이미지",
+      path: cleanUrl,
+      raw_url: cleanUrl,
+      download_url: cleanUrl,
+    },
+  };
+  $("#file-dialog-title").textContent = title || "피클 이미지";
+  renderFileDialogBody();
+  $("#file-dialog").showModal();
+}
+
 async function openLocalFileViewer(absPath) {
   try {
     const data = await api(`/api/files/view?path=${encodeURIComponent(absPath)}`);
@@ -3708,10 +3731,22 @@ $("#chat-inner").addEventListener("click", (e) => {
     openRelayDialog(shareRoomBtn.dataset.shareRoomCh, shareRoomBtn.dataset.shareRoomMsgId, { preferRoom: true });
     return;
   }
+  const remoteImgBtn = e.target.closest("[data-remote-img-url]");
+  if (remoteImgBtn) {
+    e.stopPropagation();
+    openRemoteImageViewer(remoteImgBtn.dataset.remoteImgUrl, remoteImgBtn.dataset.remoteImgAlt);
+    return;
+  }
   const target = e.target.closest("[data-file-path]");
   if (target) openLocalFileViewer(target.dataset.filePath);
 });
 $("#file-dialog-md").addEventListener("click", (e) => {
+  const remoteImgBtn = e.target.closest("[data-remote-img-url]");
+  if (remoteImgBtn) {
+    e.stopPropagation();
+    openRemoteImageViewer(remoteImgBtn.dataset.remoteImgUrl, remoteImgBtn.dataset.remoteImgAlt);
+    return;
+  }
   const target = e.target.closest("[data-file-path]");
   if (target) openLocalFileViewer(target.dataset.filePath);
 });

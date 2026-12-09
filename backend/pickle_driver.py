@@ -79,6 +79,28 @@ def strip_pickle_bubbles(text: str) -> str:
     return re.sub(r"</?bubble>", "", raw).strip()
 
 
+def rewrite_pickle_inline_images(agent_id: str, text: str, inline_images: dict[str, Any] | None) -> str:
+    """Rewrite Pickle internal `workdir/...` markdown image paths to ACC proxy URLs."""
+    out = str(text or "")
+    if not isinstance(inline_images, dict) or not inline_images or not agent_id:
+        return out
+    q_aid = urllib.parse.quote(str(agent_id), safe="")
+    appended: list[str] = []
+    for raw_key, raw_attach in inline_images.items():
+        key = str(raw_key or "").strip()
+        attach = str(raw_attach or "").strip().lstrip("/")
+        if not attach or ".." in attach.split("/") or "\\" in attach:
+            continue
+        proxy_url = f"/api/pickle/{q_aid}/attachment?path={urllib.parse.quote(attach, safe='/')}"
+        if key and key in out:
+            out = out.replace(f"]({key})", f"]({proxy_url})")
+        elif proxy_url not in out:
+            appended.append(f"![이미지]({proxy_url})")
+    if appended:
+        out = (out.rstrip() + "\n\n" + "\n".join(appended)).strip()
+    return out
+
+
 def _validate_agent_id(agent_id: str) -> str:
     clean = str(agent_id or "").strip().lower()
     if not _AGENT_ID_RE.match(clean):
@@ -452,7 +474,7 @@ class PickleDriver:
         return room_id
 
     @staticmethod
-    def _normalize_history_messages(raw_items: Any) -> list[dict[str, Any]]:
+    def _normalize_history_messages(raw_items: Any, *, agent_id: str = "") -> list[dict[str, Any]]:
         if not isinstance(raw_items, list):
             return []
         out: list[dict[str, Any]] = []
@@ -463,6 +485,7 @@ class PickleDriver:
             if role not in {"user", "assistant"}:
                 continue
             text = strip_pickle_bubbles(str(item.get("text") or ""))
+            text = rewrite_pickle_inline_images(agent_id, text, item.get("inline_images"))
             if not text:
                 continue
             out.append(
@@ -492,14 +515,14 @@ class PickleDriver:
                     f"/api/rooms/{urllib.parse.quote(room_id, safe='')}/history/delta",
                     params={"after_seq": after_seq, "limit": max(1, min(limit, 200))},
                 )
-                msgs = self._normalize_history_messages(res.get("items") or res.get("messages"))
+                msgs = self._normalize_history_messages(res.get("items") or res.get("messages"), agent_id=aid)
             else:
                 res = await self._api_request(
                     aid,
                     "GET",
                     f"/api/rooms/{urllib.parse.quote(room_id, safe='')}/history",
                 )
-                msgs = self._normalize_history_messages(res.get("items") or res.get("messages"))[-limit:]
+                msgs = self._normalize_history_messages(res.get("items") or res.get("messages"), agent_id=aid)[-limit:]
             if msgs:
                 max_seq = max(int(m.get("seq") or 0) for m in msgs)
                 if max_seq > after_seq:
@@ -629,6 +652,7 @@ class PickleDriver:
                                     continue
                                 mid = str(ev_data.get("id") or "")
                                 txt = strip_pickle_bubbles(str(ev_data.get("text") or ""))
+                                txt = rewrite_pickle_inline_images(agent_id, txt, ev_data.get("inline_images"))
                                 dedupe_key = mid or f"seq:{seq}"
                                 if txt and dedupe_key not in seen_ids:
                                     seen_ids.add(dedupe_key)
@@ -661,7 +685,7 @@ class PickleDriver:
                     f"/api/rooms/{urllib.parse.quote(room_id, safe='')}/history/delta",
                     params={"after_seq": max_seq, "limit": 20},
                 )
-                for msg in self._normalize_history_messages(delta.get("items") or delta.get("messages")):
+                for msg in self._normalize_history_messages(delta.get("items") or delta.get("messages"), agent_id=aid):
                     if msg["role"] == "assistant" and msg["text"]:
                         reply_parts.append(msg["text"])
                         if msg["seq"] > max_seq:
@@ -690,6 +714,34 @@ class PickleDriver:
             "room_id": room_id,
             "duration_ms": int((time.monotonic() - t0) * 1000),
         }
+
+    async def fetch_attachment(self, agent_id: str, rel_path: str, *, thumbnail: bool = False) -> tuple[bytes, str]:
+        """Download a Pickle attachment (or its thumbnail) using the agent's JWT."""
+        clean = str(rel_path or "").strip().lstrip("/")
+        if not clean or "\\" in clean or ".." in clean.split("/"):
+            raise ValueError("유효하지 않은 첨부 경로입니다.")
+        encoded = "/".join(urllib.parse.quote(seg, safe="") for seg in clean.split("/") if seg)
+        if not encoded:
+            raise ValueError("유효하지 않은 첨부 경로입니다.")
+
+        async def _get(path: str, *, force_refresh: bool = False) -> httpx.Response:
+            jwt = await self._get_access_token(agent_id, force_refresh=force_refresh)
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                return await client.get(
+                    f"{self.base_url}{path}",
+                    headers={"Authorization": f"Bearer {jwt}"},
+                )
+
+        target_path = f"/api/attachments/{encoded}/thumbnail" if thumbnail else f"/api/attachments/{encoded}"
+        resp = await _get(target_path)
+        if resp.status_code == 401:
+            resp = await _get(target_path, force_refresh=True)
+        if thumbnail and resp.status_code == 404:
+            resp = await _get(f"/api/attachments/{encoded}")
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Pickle attachment HTTP {resp.status_code}")
+        ctype = str(resp.headers.get("content-type") or "application/octet-stream").split(";")[0].strip()
+        return resp.content, ctype
 
     # --- Passkey (CTAP2 Hybrid / caBLE v2) QR Helper ---
 
