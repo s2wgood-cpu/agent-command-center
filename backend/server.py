@@ -7,6 +7,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -50,9 +51,13 @@ from .agy_runner import (
     run_herdr_slash_command,
     send_herdr_keys,
     send_herdr_text,
+    set_herdr_pane_effort,
     slash_unsupported_error,
     upload_file_to_remote_machine,
 )
+from .group_room import GroupRoomEngine, normalize_room_members
+from .muse_ws_driver import MuseWsDriver
+from .pickle_driver import PickleDriver
 from .cockpit_service import (
     AGY_QUOTA_CACHE_TTL_SEC,
     FLOW_MUSIC_SCAN_SCRIPT,
@@ -166,6 +171,12 @@ class HubRuntime:
         self.base_dir = base_dir
         self.store = ConfigStore(config_path)
         self.storage = HubStorage(db_path)
+        self.muse_ws = MuseWsDriver(cookies_dir=self.base_dir / "data" / "muse_cookies")
+        self.pickle = PickleDriver(
+            sessions_dir=self.base_dir / "data" / "pickle_sessions",
+            bin_dir=self.base_dir / "data" / "bin",
+        )
+        self.group_rooms = GroupRoomEngine(self)
         self.ws = ConnectionManager()
         self.enable_watcher = enable_watcher
         self.file_roots: dict[str, Path] = dict(file_roots) if file_roots is not None else {
@@ -255,6 +266,13 @@ class HubRuntime:
                     pass
         for t in list(self._background_tasks):
             t.cancel()
+        for drv in (self.pickle, self.muse_ws):
+            close_fn = getattr(drv, "close", None)
+            if callable(close_fn):
+                try:
+                    await close_fn()
+                except Exception:
+                    pass
 
     async def sync_herdr_transcript_replies(
         self,
@@ -705,6 +723,28 @@ class HubRuntime:
             )
             return {"agent_id": aid, "ok": True, "streaming": True, "reply_msg_id": reply_msg["id"]}
 
+        if driver in {"muse_ws", "pickle_sse"}:
+            if dry_run:
+                return {"agent_id": aid, "ok": True, "dry_run": True, "message_id": user_msg["id"]}
+            reply_msg = self.storage.add_message(
+                aid,
+                aid,
+                "user",
+                "direct",
+                "응답 생성 중...",
+                status="streaming",
+                meta={"reply_to": user_msg["id"], "driver": driver},
+            )
+            await self.ws.broadcast("message_created", reply_msg)
+            self.track_task(
+                self._run_web_direct_background(
+                    agent,
+                    content=content,
+                    reply_msg_id=reply_msg["id"],
+                )
+            )
+            return {"agent_id": aid, "ok": True, "streaming": True, "reply_msg_id": reply_msg["id"]}
+
         if driver == "git_poll":
             git_res = await async_create_and_push_request(
                 repo,
@@ -738,6 +778,37 @@ class HubRuntime:
             return {"agent_id": aid, "ok": True, **git_res}
 
         return {"agent_id": aid, "ok": False, "error": f"Unsupported driver: {driver}"}
+
+    async def _run_web_direct_background(
+        self,
+        agent: dict[str, Any],
+        *,
+        content: str,
+        reply_msg_id: int,
+    ) -> None:
+        aid = agent["id"]
+        drv = self.pickle if agent.get("driver") == "pickle_sse" else self.muse_ws
+        try:
+            res = await drv.send_prompt(agent, content, wait_reply=True)
+            ok = bool(res.get("ok"))
+            reply_txt = str(res.get("reply") or "").strip() if ok else f"[오류] {res.get('error') or '응답 실패'}"
+            if ok and not reply_txt:
+                reply_txt = "(빈 응답)"
+            updated = self.storage.update_message(
+                reply_msg_id,
+                content=reply_txt,
+                status="done" if ok else "error",
+            )
+            if updated:
+                await self.ws.broadcast("message_updated", updated)
+        except Exception as exc:
+            updated = self.storage.update_message(
+                reply_msg_id,
+                content=f"[오류] {exc}",
+                status="error",
+            )
+            if updated:
+                await self.ws.broadcast("message_updated", updated)
 
     async def _run_agy_background(
         self,
@@ -885,10 +956,19 @@ def create_app(
         repo = cfg["settings"].get("shared_git_repo", "")
         inbox = scan_inbox(repo) if repo and Path(repo).exists() else {"items": [], "counts": {"open": 0, "wip": 0, "hold": 0, "done": 0}}
         commits = get_recent_commits(repo, limit=20) if repo and Path(repo).exists() else []
+        rooms = runtime.storage.list_group_rooms()
+        pickle_sessions = {
+            a["id"]: runtime.pickle.session_info(a["id"])
+            for a in cfg["agents"]
+            if a.get("driver") == "pickle_sse" or a.get("id") in {"cherry", "macaron", "jelly"}
+        }
         return {
             "settings": cfg["settings"],
             "agents": cfg["agents"],
             "workspaces": cfg.get("workspaces") or {"tabs": [], "active_id": ""},
+            "rooms": rooms,
+            "room_statuses": {r["id"]: runtime.group_rooms.get_room_status(r["id"]) for r in rooms},
+            "pickle_sessions": pickle_sessions,
             "agent_status": runtime.agent_status,
             "inbox": inbox,
             "commits": commits,
@@ -965,6 +1045,10 @@ def create_app(
         if drv == "local_agy":
             res = check_agy_binary(ag.get("herdr_match", ""))
             res["processes"] = len(list_running_agy_processes())
+        elif drv == "muse_ws":
+            res = await runtime.muse_ws.health_check(ag)
+        elif drv == "pickle_sse":
+            res = await runtime.pickle.health_check(ag)
         else:
             repo = runtime.store.get_settings().get("shared_git_repo", "")
             rem = await async_get_remote_head_sha(repo)
@@ -975,6 +1059,221 @@ def create_app(
             "detail": res.get("error") or ("정상" if res.get("ok") else ""),
         }
         return {"agent_id": agent_id, **res}
+
+    @app.post("/api/agents/{agent_id}/muse-auth-export")
+    async def api_muse_auth_export(agent_id: str, payload: dict[str, Any] | None = None):
+        ag = runtime.store.get_agent(agent_id)
+        if not ag:
+            raise HTTPException(status_code=404, detail="Agent not found")
+        body = payload or {}
+        profile_id = str(body.get("profile_id") or ag.get("profile_id") or "").strip()
+        res = await runtime.muse_ws.export_and_verify(ag, profile_id)
+        status_label = "auth_required" if res.get("auth_required") else ("ok" if res.get("ok") else "error")
+        status_entry = {
+            "status": status_label,
+            "last_checked": time.time(),
+            "detail": res.get("error") or ("정상" if res.get("ok") else ""),
+        }
+        runtime.agent_status[agent_id] = status_entry
+        await runtime.ws.broadcast("agent_status", {"agent_id": agent_id, **status_entry})
+        return {"agent_id": agent_id, **res}
+
+    @app.post("/api/agents/{agent_id}/sync-web")
+    async def api_agent_sync_web(agent_id: str, limit: int = Query(20, ge=1, le=50)):
+        ag = runtime.store.get_agent(agent_id)
+        if not ag:
+            raise HTTPException(status_code=404, detail="Agent not found")
+        drv = ag.get("driver")
+        if drv == "muse_ws":
+            res = await runtime.muse_ws.sync_history(ag, limit=limit)
+        elif drv == "pickle_sse":
+            res = await runtime.pickle.sync_history(ag, limit=limit)
+        else:
+            raise HTTPException(status_code=400, detail="웹/실시간 드라이버 에이전트만 동기화할 수 있습니다.")
+        return {"agent_id": agent_id, **res}
+
+    # --- Pickle Passkey QR & Session Routes ---
+
+    @app.get("/api/pickle/{agent_id}/status")
+    async def api_pickle_status(agent_id: str):
+        ag = runtime.store.get_agent(agent_id)
+        if not ag:
+            raise HTTPException(status_code=404, detail="Agent not found")
+        return {
+            "ok": True,
+            "agent_id": agent_id,
+            "session": runtime.pickle.session_info(agent_id),
+            "passkey": runtime.pickle.get_passkey_status(agent_id),
+        }
+
+    @app.post("/api/pickle/{agent_id}/passkey/start")
+    async def api_pickle_passkey_start(agent_id: str):
+        ag = runtime.store.get_agent(agent_id)
+        if not ag:
+            raise HTTPException(status_code=404, detail="Agent not found")
+
+        async def _on_update(aid: str, job: dict[str, Any]) -> None:
+            await runtime.ws.broadcast(
+                "pickle_login_updated",
+                {"agent_id": aid, "passkey": job, "session": runtime.pickle.session_info(aid)},
+            )
+
+        async def _on_complete(aid: str, info: dict[str, Any]) -> None:
+            cur = runtime.store.get_agent(aid)
+            if cur and cur.get("driver") != "pickle_sse":
+                runtime.store.upsert_agent({**cur, "driver": "pickle_sse", "default_mode": "direct"})
+            runtime.agent_status[aid] = {"status": "ok", "last_checked": time.time(), "detail": "피클 실시간 연결됨"}
+            await runtime.ws.broadcast("agents_updated", {"agents": runtime.store.list_agents()})
+            await runtime.ws.broadcast(
+                "pickle_login_updated",
+                {"agent_id": aid, "passkey": runtime.pickle.get_passkey_status(aid), "session": info},
+            )
+
+        job = await runtime.pickle.start_passkey_login(agent_id, on_update=_on_update, on_complete=_on_complete)
+        return {
+            "ok": True,
+            "agent_id": agent_id,
+            "passkey": job,
+            "session": runtime.pickle.session_info(agent_id),
+        }
+
+    @app.post("/api/pickle/{agent_id}/passkey/cancel")
+    async def api_pickle_passkey_cancel(agent_id: str):
+        res = await runtime.pickle.cancel_passkey_login(agent_id)
+        await runtime.ws.broadcast(
+            "pickle_login_updated",
+            {"agent_id": agent_id, "passkey": runtime.pickle.get_passkey_status(agent_id), "session": runtime.pickle.session_info(agent_id)},
+        )
+        return res
+
+    @app.post("/api/pickle/{agent_id}/logout")
+    async def api_pickle_logout(agent_id: str):
+        ag = runtime.store.get_agent(agent_id)
+        if not ag:
+            raise HTTPException(status_code=404, detail="Agent not found")
+        await runtime.pickle.cancel_passkey_login(agent_id)
+        runtime.pickle.logout(agent_id)
+        if ag.get("driver") == "pickle_sse":
+            runtime.store.upsert_agent({**ag, "driver": "git_poll", "default_mode": "git_only"})
+            await runtime.ws.broadcast("agents_updated", {"agents": runtime.store.list_agents()})
+        info = runtime.pickle.session_info(agent_id)
+        await runtime.ws.broadcast("pickle_login_updated", {"agent_id": agent_id, "session": info})
+        return {"ok": True, "agent_id": agent_id, "session": info}
+
+    # --- Group Rooms (Multi-Bot Chat) ---
+
+    @app.get("/api/rooms")
+    async def api_list_rooms():
+        rooms = runtime.storage.list_group_rooms()
+        return {
+            "ok": True,
+            "rooms": rooms,
+            "statuses": {r["id"]: runtime.group_rooms.get_room_status(r["id"]) for r in rooms},
+        }
+
+    @app.post("/api/rooms")
+    async def api_create_room(payload: dict[str, Any]):
+        name = str(payload.get("name") or "").strip()
+        members = normalize_room_members(payload.get("members") or [])
+        if not name:
+            raise HTTPException(status_code=400, detail="단톡방 이름을 입력해 주세요.")
+        if not members:
+            raise HTTPException(status_code=400, detail="최소 1명 이상의 봇을 초대해 주세요.")
+        room = runtime.storage.create_group_room(
+            name,
+            members,
+            topic=str(payload.get("topic") or ""),
+            mode=str(payload.get("mode") or "mention"),
+            max_rounds=int(payload.get("max_rounds") or 2),
+        )
+        await runtime.ws.broadcast("rooms_updated", {"rooms": runtime.storage.list_group_rooms()})
+        return {"ok": True, "room": room}
+
+    @app.patch("/api/rooms/{room_id}")
+    async def api_update_room(room_id: str, payload: dict[str, Any]):
+        members = normalize_room_members(payload["members"]) if "members" in payload else None
+        if members is not None and not members:
+            raise HTTPException(status_code=400, detail="최소 1명 이상의 봇을 초대해 주세요.")
+        try:
+            room = runtime.storage.update_group_room(
+                room_id,
+                name=payload.get("name"),
+                members=members,
+                topic=payload.get("topic"),
+                mode=payload.get("mode"),
+                max_rounds=payload.get("max_rounds"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if not room:
+            raise HTTPException(status_code=404, detail="단톡방을 찾을 수 없습니다.")
+        await runtime.ws.broadcast("rooms_updated", {"rooms": runtime.storage.list_group_rooms()})
+        return {"ok": True, "room": room}
+
+    @app.delete("/api/rooms/{room_id}")
+    async def api_delete_room(room_id: str):
+        await runtime.group_rooms.stop_room(room_id)
+        deleted = runtime.storage.delete_group_room(room_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="단톡방을 찾을 수 없습니다.")
+        await runtime.ws.broadcast("rooms_updated", {"rooms": runtime.storage.list_group_rooms()})
+        return {"ok": True, "room_id": room_id}
+
+    @app.post("/api/rooms/{room_id}/send")
+    async def api_send_room(room_id: str, payload: dict[str, Any]):
+        content = str(payload.get("content") or "").strip()
+        attachments = runtime.validate_attachments(payload.get("attachments"))
+        if not content and not attachments:
+            raise HTTPException(status_code=400, detail="메시지를 입력해 주세요.")
+        res = await runtime.group_rooms.send_message(room_id, content or "첨부 파일 확인해줘", attachments=attachments)
+        if not res.get("ok"):
+            raise HTTPException(status_code=int(res.get("status_code") or 400), detail=res.get("error") or "전송 실패")
+        return res
+
+    @app.post("/api/rooms/{room_id}/stop")
+    async def api_stop_room(room_id: str):
+        return await runtime.group_rooms.stop_room(room_id)
+
+    @app.post("/api/rooms/{room_id}/clear")
+    async def api_clear_room(room_id: str):
+        res = await runtime.group_rooms.clear_room(room_id)
+        if not res.get("ok"):
+            raise HTTPException(status_code=int(res.get("status_code") or 400), detail=res.get("error") or "초기화 실패")
+        return res
+
+    @app.post("/api/rooms/{room_id}/post")
+    async def api_post_room(room_id: str, payload: dict[str, Any]):
+        content = str(payload.get("content") or "").strip()
+        attachments = runtime.validate_attachments(payload.get("attachments"))
+        if not content and not attachments:
+            raise HTTPException(status_code=400, detail="게시할 내용을 입력해 주세요.")
+        raw_trigger = payload.get("trigger_replies")
+        trigger_replies = None if raw_trigger is None else bool(raw_trigger)
+        res = await runtime.group_rooms.post_as_member(
+            room_id,
+            content or "첨부 파일 공유",
+            sender_key=str(payload.get("sender_key") or "").strip(),
+            sender_label=str(payload.get("sender_label") or "").strip(),
+            sender_color=str(payload.get("sender_color") or "").strip(),
+            trigger_replies=trigger_replies,
+            attachments=attachments,
+            source_channel=str(payload.get("source_channel") or "").strip(),
+        )
+        if not res.get("ok"):
+            raise HTTPException(status_code=int(res.get("status_code") or 400), detail=res.get("error") or "게시 실패")
+        return res
+
+    @app.post("/api/herdr/panes/{pane_id}/effort")
+    async def api_herdr_effort(pane_id: str, payload: dict[str, Any]):
+        level = str(payload.get("effort") or payload.get("level") or "").strip().lower()
+        if not level:
+            raise HTTPException(status_code=400, detail="변경할 effort 단계를 지정해 주세요.")
+        res = await set_herdr_pane_effort(pane_id, level)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=res.get("error") or "Effort 변경 실패")
+        fresh_panes = await asyncio.to_thread(list_herdr_agents)
+        await runtime.ws.broadcast("herdr_updated", {"panes": fresh_panes})
+        return res
 
     @app.get("/api/herdr/panes")
     async def api_herdr_panes():
@@ -1325,6 +1624,19 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Herdr `{pane_id}` 팬을 찾지 못했습니다.")
 
         delivery_prompt = content
+        if (
+            not pane.get("machine")
+            and re.search(r"단톡방|단톡|그룹방|그룹채팅|봇\s*회의실", content)
+            and re.search(r"올려|게시|공유|전달|보내|토론|의견|나눠|물어|남겨|써", content)
+        ):
+            rooms = runtime.storage.list_group_rooms()
+            if rooms:
+                rooms_summary = ", ".join(f'{r["name"]}({r["id"]})' for r in rooms[:8])
+                delivery_prompt += (
+                    f'\n[ACC 단톡방 게시 도구: 현재 단톡방 {rooms_summary} · '
+                    f'게시: acc-room post "<방이름>" "<내용>" --as herdr:{pane_id} '
+                    f'(토론방은 자동 토론 시작, 조용히 올릴 때만 --no-trigger)]'
+                )
         if attachments:
             machine = pane.get("machine", "")
             forwarded_paths: list[str] = []

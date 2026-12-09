@@ -6,6 +6,7 @@ import json
 import sqlite3
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +63,17 @@ class HubStorage:
                     state TEXT NOT NULL,
                     sha TEXT NOT NULL DEFAULT '',
                     seen_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS group_rooms (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    topic TEXT NOT NULL DEFAULT '',
+                    mode TEXT NOT NULL DEFAULT 'mention',
+                    max_rounds INTEGER NOT NULL DEFAULT 2,
+                    members_json TEXT NOT NULL DEFAULT '[]',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
                 );
                 """
             )
@@ -309,3 +321,107 @@ class HubStorage:
                 """,
                 (file_key, state, sha, now),
             )
+
+    # --- Group Rooms (Multi-Bot Chat) ---
+
+    @staticmethod
+    def _row_to_group_room(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            members = json.loads(row["members_json"] or "[]")
+        except Exception:
+            members = []
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "topic": row["topic"],
+            "mode": row["mode"],
+            "max_rounds": int(row["max_rounds"]),
+            "members": members,
+            "created_at": float(row["created_at"]),
+            "updated_at": float(row["updated_at"]),
+        }
+
+    def list_group_rooms(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM group_rooms ORDER BY updated_at DESC, created_at DESC"
+            ).fetchall()
+        return [self._row_to_group_room(r) for r in rows]
+
+    def get_group_room(self, room_id: str) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM group_rooms WHERE id = ?", (room_id,)).fetchone()
+        return self._row_to_group_room(row) if row else None
+
+    def create_group_room(
+        self,
+        name: str,
+        members: list[dict[str, Any]],
+        *,
+        topic: str = "",
+        mode: str = "mention",
+        max_rounds: int = 2,
+    ) -> dict[str, Any]:
+        clean_name = str(name or "").strip()[:48]
+        if not clean_name:
+            raise ValueError("단톡방 이름을 입력해 주세요.")
+        clean_mode = mode if mode in {"mention", "debate"} else "mention"
+        clean_rounds = max(1, min(3, int(max_rounds or 2)))
+        now = time.time()
+        room_id = f"r-{uuid.uuid4().hex[:8]}"
+        members_json = json.dumps(list(members or []), ensure_ascii=False)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO group_rooms (id, name, topic, mode, max_rounds, members_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (room_id, clean_name, str(topic or "").strip()[:160], clean_mode, clean_rounds, members_json, now, now),
+            )
+            row = conn.execute("SELECT * FROM group_rooms WHERE id = ?", (room_id,)).fetchone()
+        assert row is not None
+        return self._row_to_group_room(row)
+
+    def update_group_room(
+        self,
+        room_id: str,
+        *,
+        name: str | None = None,
+        members: list[dict[str, Any]] | None = None,
+        topic: str | None = None,
+        mode: str | None = None,
+        max_rounds: int | None = None,
+    ) -> dict[str, Any] | None:
+        existing = self.get_group_room(room_id)
+        if not existing:
+            return None
+        new_name = str(name).strip()[:48] if name is not None else existing["name"]
+        if not new_name:
+            raise ValueError("단톡방 이름을 입력해 주세요.")
+        new_topic = str(topic).strip()[:160] if topic is not None else existing["topic"]
+        new_mode = mode if mode in {"mention", "debate"} else existing["mode"]
+        new_rounds = max(1, min(3, int(max_rounds))) if max_rounds is not None else existing["max_rounds"]
+        new_members = list(members) if members is not None else existing["members"]
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE group_rooms
+                SET name = ?, topic = ?, mode = ?, max_rounds = ?, members_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_name, new_topic, new_mode, new_rounds, json.dumps(new_members, ensure_ascii=False), now, room_id),
+            )
+            row = conn.execute("SELECT * FROM group_rooms WHERE id = ?", (room_id,)).fetchone()
+        return self._row_to_group_room(row) if row else None
+
+    def delete_group_room(self, room_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM group_rooms WHERE id = ?", (room_id,))
+            conn.execute("DELETE FROM messages WHERE channel_id = ?", (f"room:{room_id}",))
+            return cur.rowcount > 0
+
+    def clear_group_room_messages(self, room_id: str) -> int:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM messages WHERE channel_id = ?", (f"room:{room_id}",))
+            return int(cur.rowcount or 0)

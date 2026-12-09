@@ -18,7 +18,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "slack_webhook_url": "",
 }
 
-VALID_DRIVERS = {"git_poll", "local_agy"}
+VALID_DRIVERS = {"git_poll", "local_agy", "muse_ws", "pickle_sse"}
 ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
 
@@ -165,7 +165,7 @@ class ConfigStore:
 
         default_mode = payload.get("default_mode", base.get("default_mode"))
         if not default_mode:
-            default_mode = "direct" if driver == "local_agy" else "git_only"
+            default_mode = "direct" if driver in {"local_agy", "muse_ws", "pickle_sse"} else "git_only"
 
         merged = {
             "id": agent_id,
@@ -179,6 +179,10 @@ class ConfigStore:
         }
         if driver == "git_poll":
             merged["poll_interval_min"] = int(payload.get("poll_interval_min", base.get("poll_interval_min", 5)))
+        elif driver == "muse_ws":
+            merged["profile_id"] = (payload.get("profile_id") if "profile_id" in payload else base.get("profile_id", "")).strip()
+            merged["profile_name"] = (payload.get("profile_name") if "profile_name" in payload else base.get("profile_name", "")).strip()
+            merged["browser"] = (payload.get("browser") if "browser" in payload else base.get("browser", "chrome")).strip() or "chrome"
         elif driver == "local_agy":
             default_cwd = os.environ.get("ACC_WORKSPACE_DIR") or str(Path.home())
             merged["cwd"] = (payload.get("cwd") or base.get("cwd") or default_cwd).strip()

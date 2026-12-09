@@ -20,6 +20,29 @@
       "cwd": "",
       "model": "",
       "herdr_match": ""
+    },
+    {
+      "id": "muse-bot",
+      "name": "Muse Bot",
+      "driver": "muse_ws",
+      "default_mode": "direct",
+      "inbox_id": "muse-bot",
+      "enabled": false,
+      "color": "#8b5cf6",
+      "description": "Meta Muse real-time WebSocket agent (requires muse-cli)",
+      "profile_id": "Default",
+      "profile_name": "Default",
+      "browser": "chrome"
+    },
+    {
+      "id": "pickle-bot",
+      "name": "Pickle Bot",
+      "driver": "pickle_sse",
+      "default_mode": "direct",
+      "inbox_id": "pickle-bot",
+      "enabled": false,
+      "color": "#f59e0b",
+      "description": "Pickle real-time SSE + Passkey QR agent"
     }
   ],
   "workspaces": {

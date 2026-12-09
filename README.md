@@ -71,3 +71,11 @@ cd agent-command-center
 .venv/bin/pip install -r requirements-dev.txt
 .venv/bin/pytest -q
 ```
+
+
+## 최근 추가된 주요 기능
+
+- **Meta Muse 실시간 WS (`muse_ws`)**: Chrome 프로필 쿠키 추출(`POST /api/agents/{id}/muse-auth-export`) + Noise-XX WebSocket 직결 (`muse-cli` 선택 설치 시 활성).
+- **Pickle 실시간 SSE + 패스키 QR (`pickle_sse`)**: `aigit-passkey` FIDO2/caBLE v2 QR 페어링(`0600` 세션 격리) + SSE 실시간 대화/히스토리 동기화.
+- **멀티 봇 단톡방 (`room:*`)**: 지목형(`mention`) 및 자동 티키타카 토론 모드(`debate`), 한국어 조사 허용 `@멘션`, 1:1 답변 원클릭 공유(`POST /api/rooms/{id}/post`), `/new` 대화 초기화(`POST /api/rooms/{id}/clear`), PC 멀티 분할 화면 지원, `scripts/acc_room.py` CLI.
+- **인라인 추론 강도(Effort) UI**: 컴포저 하단 `<Model> · <effort> ^` 팝오버 및 터미널 실사 검증(`POST /api/herdr/panes/{pane_id}/effort`).

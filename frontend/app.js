@@ -113,6 +113,10 @@ const state = {
   cockpitLoading: false,
   agents: [],
   herdrPanes: [],
+  rooms: [],
+  roomStatuses: {},
+  pickleSessions: {},
+  pickleQrAgentId: "",
   agentStatus: {},
   inbox: { items: [], counts: {} },
   commits: [],
@@ -146,6 +150,8 @@ const MODE_LABELS = {
 const DRIVER_LABELS = {
   git_poll: "Git",
   local_agy: "로컬",
+  muse_ws: "뮤즈 WS",
+  pickle_sse: "피클 SSE",
 };
 
 const QUICK_PROMPTS = {
@@ -466,6 +472,7 @@ function renderMarkdown(raw) {
 
 function parseChannel(ch) {
   if (!ch || ch === "all") return { kind: "all", id: "all" };
+  if (ch.startsWith("room:")) return { kind: "room", id: ch.slice(5), channelId: ch };
   if (ch.startsWith("herdr:")) return { kind: "herdr", id: ch.slice(6), channelId: ch };
   if (ch.startsWith("agent:")) return { kind: "agent", id: ch.slice(6), channelId: ch.slice(6) };
   return { kind: "agent", id: ch, channelId: ch };
@@ -1461,6 +1468,7 @@ function renderSidebar() {
     bindListHandlers(herdrListEl);
   }
 
+  renderGroupRoomsSidebar();
   renderBroadcastBar();
 }
 
@@ -1486,6 +1494,26 @@ function syncComposerTargetBar() {
 
   if (cur.kind === "all") {
     input.placeholder = "지시나 질문 입력…";
+    return;
+  }
+
+  if (cur.kind === "room") {
+    const room = (state.rooms || []).find((r) => r.id === cur.id);
+    const rSt = state.roomStatuses?.[cur.id];
+    avatar.textContent = "💬";
+    avatar.setAttribute("style", avatarStyle("#6366f1"));
+    $("#active-agent-name").textContent = room ? room.name : "단톡방";
+    const modeLabel = room?.mode === "debate" ? `토론(최대 ${room?.max_rounds || 2}바퀴)` : "지목형";
+    $("#active-agent-meta").textContent = rSt?.running
+      ? `진행 중 (${rSt.round}/${rSt.max_rounds}바퀴) · ${rSt.current_speaker || "응답 대기"}`
+      : `${room?.members?.length || 0}명 참여 · ${modeLabel}${room?.topic ? ` · ${room.topic}` : ""}`;
+    $("#btn-health-check").disabled = true;
+    $("#btn-edit-active").disabled = true;
+    $("#auth-banner").hidden = true;
+    renderQuestionCard();
+    renderStepsBar();
+    syncComposerTargetBar();
+    syncComposerEffortUi();
     return;
   }
 
@@ -1574,6 +1602,25 @@ function syncStageHeader() {
   if (convPill) convPill.hidden = true;
   const convBanner = $("#conv-threshold-banner");
   if (convBanner && cur.kind !== "herdr") convBanner.hidden = true;
+  const pickleQrBtn = $("#btn-pickle-qr");
+  if (pickleQrBtn) {
+    const ag = cur.kind === "agent" ? getActiveAgent() : null;
+    const isPickleAgent = Boolean(ag && (["cherry", "macaron", "jelly"].includes(ag.id) || ag.driver === "pickle_sse"));
+    pickleQrBtn.hidden = !isPickleAgent;
+    if (isPickleAgent && ag) {
+      const pSess = state.pickleSessions?.[ag.id];
+      pickleQrBtn.textContent = pSess?.connected ? "🔑 피클 연결됨" : "🔑 피클 QR 연결";
+    }
+  }
+  const clearRoomBtn = $("#btn-clear-room");
+  if (clearRoomBtn) clearRoomBtn.hidden = cur.kind !== "room";
+  const editRoomBtn = $("#btn-edit-room");
+  if (editRoomBtn) editRoomBtn.hidden = cur.kind !== "room";
+  const stopRoomBtn = $("#btn-stop-room");
+  if (stopRoomBtn) {
+    const rSt = cur.kind === "room" ? state.roomStatuses?.[cur.id] : null;
+    stopRoomBtn.hidden = !(cur.kind === "room" && rSt?.running);
+  }
   const swBtn = $("#btn-switch-account");
   if (swBtn) swBtn.hidden = !(cur.kind === "herdr" && activePane?.agent === "agy");
   const stopBtn = $("#btn-stop-herdr");
@@ -1753,9 +1800,29 @@ function renderWelcomeStage(cur, channelKey = state.activeChannel) {
   `;
 }
 
-function resolveSenderBadge(sender) {
-  const ag = state.agents.find((a) => a.id === sender);
+function resolveSenderBadge(sender, meta = null) {
+  if (meta && meta.sender_label) {
+    const lbl = String(meta.sender_label);
+    const clr = String(meta.sender_color || "#6366f1");
+    let glyph = lbl.slice(0, 1) || "🤖";
+    if (sender === "relay") glyph = "🧭";
+    else if (sender.startsWith("agent:")) {
+      const ag = state.agents.find((a) => a.id === sender.slice(6));
+      if (ag) glyph = monogramForAgent(ag);
+    } else if (sender.startsWith("herdr:")) {
+      glyph = ">_";
+    }
+    return { label: lbl, glyph, color: clr };
+  }
+  if (sender === "relay") return { label: "재미", glyph: "🧭", color: "#3b82f6" };
+  const agId = sender.startsWith("agent:") ? sender.slice(6) : sender;
+  const ag = state.agents.find((a) => a.id === agId);
   if (ag) return { label: shortAgentLabel(ag), glyph: monogramForAgent(ag), color: ag.color || "#d97757" };
+  if (sender.startsWith("herdr:")) {
+    const pid = sender.slice(6);
+    const pane = state.herdrPanes.find((p) => p.pane_id === pid);
+    return { label: pane?.display_name || pid, glyph: ">_", color: "#34d399" };
+  }
   if (sender === "OmO" || sender.startsWith("OmO")) return { label: sender, glyph: "Om", color: "#a855f7" };
   return { label: sender, glyph: ">_", color: "#34d399" };
 }
@@ -2358,22 +2425,34 @@ function buildChannelMessagesHtml(channelKey, { maxMessages = 0 } = {}) {
           </article>
         `;
       }
-      const badge = resolveSenderBadge(m.sender);
+      const badge = resolveSenderBadge(m.sender, m.meta);
       const errCls = m.status === "error" ? "is-error" : "";
       const liveInfo = m.status === "streaming" ? state.liveStreams[m.id] : null;
       const bodyHtml = liveInfo
         ? renderLiveCardHtml(liveInfo, m.content)
         : renderMarkdown(m.content);
+      const roomBadgeHtml = cur.kind === "room"
+        ? (m.meta?.round
+          ? `<span class="msg-room-round">${escapeHtml(String(m.meta.round))}바퀴</span>`
+          : m.meta?.posted_by === "member_post"
+            ? `<span class="msg-room-round">공유됨</span>`
+            : "")
+        : "";
       const relayBtnHtml = (m.status !== "streaming" && String(m.content || "").trim())
         ? `<button type="button" class="msg-relay-btn" data-relay-msg-id="${escapeHtml(String(m.id))}" data-relay-ch="${escapeHtml(channelKey)}" title="다른 팬·에이전트로 전달">전달</button>`
+        : "";
+      const roomShareBtnHtml = (cur.kind !== "room" && (state.rooms || []).length > 0 && m.status !== "streaming" && String(m.content || "").trim())
+        ? `<button type="button" class="msg-relay-btn msg-room-share-btn" data-share-room-msg-id="${escapeHtml(String(m.id))}" data-share-room-ch="${escapeHtml(channelKey)}" title="이 답변을 단톡방에 올리기">단톡방</button>`
         : "";
       return `
         <article class="msg-row is-agent ${errCls}" data-msg-id="${m.id}">
           <div class="msg-header">
             <span class="avatar-chip is-sm" style="${avatarStyle(badge.color)}">${escapeHtml(badge.glyph)}</span>
             <strong>${escapeHtml(badge.label)}</strong>
+            ${roomBadgeHtml}
             <span>${fmtTime(m.created_at)}</span>
             ${relayBtnHtml}
+            ${roomShareBtnHtml}
           </div>
           <div class="msg-doc">${bodyHtml}</div>
         </article>
@@ -3166,6 +3245,9 @@ function applyBootstrapData(data, { preserveChannel = false } = {}) {
   state.settings = data.settings;
   state.agents = data.agents;
   state.herdrPanes = data.herdr_panes || [];
+  state.rooms = data.rooms || [];
+  state.roomStatuses = data.room_statuses || {};
+  state.pickleSessions = data.pickle_sessions || {};
   const nextQuestions = {};
   const nextSteps = {};
   for (const p of state.herdrPanes) {
@@ -3422,6 +3504,46 @@ function connectWS({ force = false } = {}) {
           }
         }
       }
+    } else if (type === "rooms_updated") {
+      state.rooms = data.rooms || [];
+      renderGroupRoomsSidebar();
+      syncStageHeader();
+      renderRoomMentionBar();
+      if (isMultiSplitActive()) renderMultiStage();
+    } else if (type === "group_room_status") {
+      if (data?.room_id) {
+        state.roomStatuses[data.room_id] = data;
+        syncStageHeader();
+        renderRoomMentionBar();
+        if (isMultiSplitActive()) {
+          for (let i = 0; i < slotCountForLayout(); i += 1) {
+            if (state.splitSlots[i] === `room:${data.room_id}`) {
+              renderSplitSlot(i, { metaOnly: true });
+            }
+          }
+        }
+      }
+    } else if (type === "room_cleared") {
+      if (data?.channel_id) {
+        state.messages = state.messages.filter((m) => m.channel_id !== data.channel_id);
+        if (isMultiSplitActive()) renderMultiStage({ forceScroll: true });
+        else renderMessages({ forceScroll: true });
+      }
+    } else if (type === "pickle_login_updated") {
+      if (data?.agent_id && data?.session) {
+        state.pickleSessions[data.agent_id] = data.session;
+      }
+      if (data?.agent_id === state.pickleQrAgentId && data?.passkey) {
+        renderPickleQrState(data.passkey, data.session);
+      }
+      renderSidebar();
+      syncStageHeader();
+    } else if (type === "agents_updated") {
+      if (Array.isArray(data?.agents)) {
+        state.agents = data.agents;
+        renderSidebar();
+        syncStageHeader();
+      }
     } else if (type === "herdr_updated") {
       state.herdrPanes = data.panes || [];
       for (const p of state.herdrPanes) {
@@ -3578,6 +3700,12 @@ $("#chat-inner").addEventListener("click", (e) => {
   if (relayBtn) {
     e.stopPropagation();
     openRelayDialog(relayBtn.dataset.relayCh, relayBtn.dataset.relayMsgId);
+    return;
+  }
+  const shareRoomBtn = e.target.closest("[data-share-room-msg-id]");
+  if (shareRoomBtn) {
+    e.stopPropagation();
+    openRelayDialog(shareRoomBtn.dataset.shareRoomCh, shareRoomBtn.dataset.shareRoomMsgId, { preferRoom: true });
     return;
   }
   const target = e.target.closest("[data-file-path]");
@@ -3939,7 +4067,12 @@ composerForm.addEventListener("submit", async (e) => {
   renderPendingAttachments();
 
   try {
-    if (!bcTargets.length && cur.kind === "herdr") {
+    if (!bcTargets.length && cur.kind === "room") {
+      await api(`/api/rooms/${encodeURIComponent(cur.id)}/send`, {
+        method: "POST",
+        body: JSON.stringify({ content, attachments }),
+      });
+    } else if (!bcTargets.length && cur.kind === "herdr") {
       const parsedSlash = !attachments.length ? parseHerdrSlashInput(content) : { base: "", full: "" };
       if (parsedSlash.base) {
         await runHerdrSlash(parsedSlash.full);
@@ -5538,6 +5671,15 @@ function buildChannelSelectOptionsHtml(selectedKey) {
     }
     html += `</optgroup>`;
   }
+  const rooms = Array.isArray(state.rooms) ? state.rooms : [];
+  if (rooms.length) {
+    html += `<optgroup label="단톡방">`;
+    for (const r of rooms) {
+      const ch = `room:${r.id}`;
+      html += `<option value="${escapeHtml(ch)}" ${selectedKey === ch ? "selected" : ""}>💬 ${escapeHtml(r.name)}</option>`;
+    }
+    html += `</optgroup>`;
+  }
   return html;
 }
 
@@ -5750,6 +5892,8 @@ function mountMultiStage() {
         <div class="split-pane-actions">
           <span class="agent-tag split-status-tag"></span>
           <button type="button" class="split-mini-btn split-switch-btn" title="계정 전환 (대화 유지)" hidden>계정</button>
+          <button type="button" class="split-mini-btn split-room-new-btn" title="단톡방 대화 초기화 (/new)" hidden>새 대화</button>
+          <button type="button" class="split-mini-btn split-room-edit-btn" title="단톡방 설정 · 삭제" hidden>방 설정</button>
           <button type="button" class="split-mini-btn is-danger split-stop-btn" title="작업 중단 (Esc 1회 전송)" hidden>중단</button>
           <button type="button" class="split-mini-btn split-term-btn" hidden>터미널</button>
           <button type="button" class="split-mini-btn split-zoom-btn" title="1화면으로 크게 보기">확대</button>
@@ -5823,10 +5967,21 @@ function mountMultiStage() {
       const p = state.herdrPanes.find((x) => x.pane_id === parsed.id);
       if (p) openAccountSwitchDialog(p);
     });
-    paneEl.querySelector(".split-stop-btn")?.addEventListener("click", (e) => {
+    paneEl.querySelector(".split-stop-btn")?.addEventListener("click", async (e) => {
       e.stopPropagation();
       const parsed = parseChannel(state.splitSlots[i]);
       if (parsed.kind === "herdr") interruptHerdrPane(parsed.id, e.currentTarget);
+      else if (parsed.kind === "room") await api(`/api/rooms/${encodeURIComponent(parsed.id)}/stop`, { method: "POST" });
+    });
+    paneEl.querySelector(".split-room-new-btn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const parsed = parseChannel(state.splitSlots[i]);
+      if (parsed.kind === "room") clearGroupRoom(parsed.id);
+    });
+    paneEl.querySelector(".split-room-edit-btn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const parsed = parseChannel(state.splitSlots[i]);
+      if (parsed.kind === "room") openGroupRoomDialog(parsed.id);
     });
 
     paneEl.querySelector(".split-term-btn").addEventListener("click", (e) => {
@@ -5853,6 +6008,12 @@ function mountMultiStage() {
       if (relayBtn) {
         e.stopPropagation();
         openRelayDialog(relayBtn.dataset.relayCh, relayBtn.dataset.relayMsgId);
+        return;
+      }
+      const shareRoomBtn = e.target.closest("[data-share-room-msg-id]");
+      if (shareRoomBtn) {
+        e.stopPropagation();
+        openRelayDialog(shareRoomBtn.dataset.shareRoomCh, shareRoomBtn.dataset.shareRoomMsgId, { preferRoom: true });
         return;
       }
       const target = e.target.closest("[data-file-path]");
@@ -6054,7 +6215,12 @@ async function submitSplitComposer(slotIdx) {
   renderSplitAttachments(slotIdx);
 
   try {
-    if (cur.kind === "herdr") {
+    if (cur.kind === "room") {
+      await api(`/api/rooms/${encodeURIComponent(cur.id)}/send`, {
+        method: "POST",
+        body: JSON.stringify({ content, attachments }),
+      });
+    } else if (cur.kind === "herdr") {
       const parsedSlash = !attachments.length ? parseHerdrSlashInput(content) : { base: "", full: "" };
       if (parsedSlash.base) {
         await runHerdrSlash(parsedSlash.full, cur.id);
@@ -6104,11 +6270,13 @@ function renderSplitSlot(slotIdx, { forceScroll = false, metaOnly = false } = {}
   const tagEl = paneEl.querySelector(".split-status-tag");
   const stopBtn = paneEl.querySelector(".split-stop-btn");
   const switchBtn = paneEl.querySelector(".split-switch-btn");
+  const roomNewBtn = paneEl.querySelector(".split-room-new-btn");
+  const roomEditBtn = paneEl.querySelector(".split-room-edit-btn");
   const termBtn = paneEl.querySelector(".split-term-btn");
   const slashGrp = paneEl.querySelector(".split-slash-group");
   const ta = paneEl.querySelector(".split-prompt-input");
 
-  const optsSig = `${chKey}|${state.herdrPanes.map((p) => `${p.pane_id}:${p.terminal_name || ""}:${p.account || ""}:${p.model || ""}`).join(",")}|${state.agents.filter((a) => a.enabled).map((a) => a.id).join(",")}`;
+  const optsSig = `${chKey}|${state.herdrPanes.map((p) => `${p.pane_id}:${p.terminal_name || ""}:${p.account || ""}:${p.model || ""}`).join(",")}|${state.agents.filter((a) => a.enabled).map((a) => a.id).join(",")}|${(state.rooms || []).map((r) => `${r.id}:${r.name}`).join(",")}`;
   if (document.activeElement !== selectEl && selectEl.dataset.sig !== optsSig) {
     selectEl.dataset.sig = optsSig;
     selectEl.innerHTML = buildChannelSelectOptionsHtml(chKey);
@@ -6132,6 +6300,8 @@ function renderSplitSlot(slotIdx, { forceScroll = false, metaOnly = false } = {}
     tagEl.textContent = st.label;
     if (stopBtn) stopBtn.hidden = !isHerdrPaneBusy(pane, chKey);
     if (switchBtn) switchBtn.hidden = pane?.agent !== "agy";
+    if (roomNewBtn) roomNewBtn.hidden = true;
+    if (roomEditBtn) roomEditBtn.hidden = true;
     termBtn.hidden = !pane;
     const allowedSlash = getAllowedSlashCommandsForPane(pane);
     slashGrp.hidden = allowedSlash.length === 0;
@@ -6151,9 +6321,33 @@ function renderSplitSlot(slotIdx, { forceScroll = false, metaOnly = false } = {}
     tagEl.textContent = st?.status === "auth_required" ? "로그인" : ag ? (DRIVER_LABELS[ag.driver] || ag.driver) : "";
     if (stopBtn) stopBtn.hidden = true;
     if (switchBtn) switchBtn.hidden = true;
+    if (roomNewBtn) roomNewBtn.hidden = true;
+    if (roomEditBtn) roomEditBtn.hidden = true;
     termBtn.hidden = true;
     slashGrp.hidden = true;
     ta.placeholder = ag ? `${shortAgentLabel(ag)} 에게 지시 입력…` : "지시 입력…";
+  } else if (cur.kind === "room") {
+    const room = (state.rooms || []).find((r) => r.id === cur.id);
+    const rSt = state.roomStatuses?.[cur.id];
+    avatarEl.classList.remove("is-code");
+    avatarEl.textContent = "💬";
+    avatarEl.setAttribute("style", avatarStyle("#6366f1"));
+    const modeLbl = room?.mode === "debate" ? `토론(${room?.max_rounds || 2}바퀴)` : "지목형";
+    modelEl.textContent = rSt?.running
+      ? `진행 중 (${rSt.round}/${rSt.max_rounds}) · ${rSt.current_speaker || "응답 대기"}`
+      : `${room?.members?.length || 0}명 · ${modeLbl}${room?.topic ? ` · ${room.topic}` : ""}`;
+    tagEl.className = `agent-tag split-status-tag ${rSt?.running ? "is-warn" : ""}`;
+    tagEl.textContent = rSt?.running ? `${rSt.round}/${rSt.max_rounds}` : "단톡방";
+    if (stopBtn) {
+      stopBtn.hidden = !rSt?.running;
+      stopBtn.title = "단톡방 토론 중단";
+    }
+    if (switchBtn) switchBtn.hidden = true;
+    if (roomNewBtn) roomNewBtn.hidden = !room;
+    if (roomEditBtn) roomEditBtn.hidden = !room;
+    termBtn.hidden = true;
+    slashGrp.hidden = true;
+    ta.placeholder = "단톡방 메시지 입력 (@멘션 · /new로 새 대화)…";
   }
 
   renderStepsBarInto(paneEl.querySelector(".split-steps-bar"), chKey);
@@ -6423,17 +6617,46 @@ function findRelayMessage(channelKey, msgId) {
   return null;
 }
 
-function openRelayDialog(channelKey, msgId) {
+function syncRelayRoomOptions() {
+  const targetCh = $("#relay-target-select")?.value || "";
+  const roomOpts = $("#relay-room-options");
+  if (!roomOpts) return;
+  const isRoom = targetCh.startsWith("room:");
+  roomOpts.hidden = !isRoom;
+  if (isRoom) {
+    const triggerChk = $("#relay-room-trigger-chk");
+    const selRoom = (state.rooms || []).find((r) => `room:${r.id}` === targetCh);
+    if (triggerChk && selRoom) {
+      triggerChk.checked = selRoom.mode === "debate";
+    }
+  }
+}
+
+function openRelayDialog(channelKey, msgId, { preferRoom = false } = {}) {
   const msg = findRelayMessage(channelKey, msgId);
   if (!msg) return;
   const dlg = $("#relay-dialog");
   const select = $("#relay-target-select");
   if (!dlg || !select) return;
 
-  const senderLabel = resolveSenderBadge(msg.sender).label;
+  const badge = resolveSenderBadge(msg.sender, msg.meta);
+  const senderLabel = badge.label;
   const content = String(msg.content || "").trim();
   if (!content) return;
-  _relayState = { sourceCh: channelKey, senderLabel, content };
+  const cur = parseChannel(channelKey);
+  let senderKey = msg.meta?.sender_key || "";
+  if (!senderKey) {
+    if (cur.kind === "agent") senderKey = `agent:${cur.id}`;
+    else if (cur.kind === "herdr") senderKey = `herdr:${cur.id}`;
+    else senderKey = String(msg.sender || "");
+  }
+  _relayState = {
+    sourceCh: channelKey,
+    senderKey,
+    senderLabel,
+    senderColor: badge.color || "#6366f1",
+    content,
+  };
 
   const previewMeta = $("#relay-preview-meta");
   if (previewMeta) {
@@ -6444,7 +6667,12 @@ function openRelayDialog(channelKey, msgId) {
     previewEl.textContent = content.length > 450 ? `${content.slice(0, 450)}\n… (전체 ${content.length.toLocaleString("ko-KR")}자 전달됨)` : content;
   }
 
-  const allTargets = [
+  const roomTargets = (state.rooms || []).map((r) => ({
+    ch: `room:${r.id}`,
+    label: `[단톡방] ${r.name}`,
+    group: "단톡방",
+  }));
+  const directTargets = [
     ...sortHerdrPanes(state.herdrPanes).map((p) => {
       const ch = `herdr:${p.pane_id}`;
       const { name, model } = splitHerdrLabel(p);
@@ -6455,21 +6683,28 @@ function openRelayDialog(channelKey, msgId) {
       label: `[에이전트] ${ag.name}`,
       group: "에이전트",
     })),
-  ].filter((t) => t.ch !== channelKey);
+  ];
+  const allTargets = (preferRoom ? [...roomTargets, ...directTargets] : [...directTargets, ...roomTargets])
+    .filter((t) => t.ch !== channelKey);
 
   select.innerHTML = allTargets
     .map((t) => `<option value="${escapeHtml(t.ch)}">${escapeHtml(t.label)}</option>`)
     .join("");
   if (!allTargets.length) {
-    alert("전달할 다른 대상 팬이나 에이전트가 없습니다.");
+    alert("전달할 다른 대상 팬이나 에이전트, 단톡방이 없습니다.");
     return;
   }
 
   const noteInput = $("#relay-note-input");
   if (noteInput) noteInput.value = "";
+  const triggerChk = $("#relay-room-trigger-chk");
+  if (triggerChk) triggerChk.checked = false;
+  syncRelayRoomOptions();
   dlg.showModal();
   noteInput?.focus({ preventScroll: true });
 }
+
+$("#relay-target-select")?.addEventListener("change", syncRelayRoomOptions);
 
 function buildRelayPayloadText(relayInfo, note) {
   const header = `[전달 · ${relayInfo.senderLabel}]`;
@@ -6522,7 +6757,22 @@ $("#btn-relay-send")?.addEventListener("click", async () => {
   }
   try {
     const parsed = parseChannel(targetCh);
-    if (parsed.kind === "herdr") {
+    if (parsed.kind === "room") {
+      const note = ($("#relay-note-input")?.value || "").trim();
+      const postContent = note ? `${_relayState.content}\n\n---\n${note}` : _relayState.content;
+      const triggerReplies = Boolean($("#relay-room-trigger-chk")?.checked);
+      await api(`/api/rooms/${encodeURIComponent(parsed.id)}/post`, {
+        method: "POST",
+        body: JSON.stringify({
+          content: postContent,
+          sender_key: _relayState.senderKey,
+          sender_label: _relayState.senderLabel,
+          sender_color: _relayState.senderColor,
+          trigger_replies: triggerReplies,
+          source_channel: _relayState.sourceCh,
+        }),
+      });
+    } else if (parsed.kind === "herdr") {
       await api(`/api/herdr/panes/${encodeURIComponent(parsed.id)}/send`, {
         method: "POST",
         body: JSON.stringify({ content: payload, attachments: [] }),
@@ -6612,3 +6862,390 @@ bootstrap().then(() => {
     if (!document.hidden) loadCockpitState({ silent: true });
   }, 120000);
 });
+
+
+// === Group Rooms, Pickle Passkey QR & Inline Effort UI ===
+let _composerToastTimer = null;
+function showComposerToast(msg, kind = "ok") {
+  const el = $("#composer-toast");
+  if (!el) return;
+  if (_composerToastTimer) clearTimeout(_composerToastTimer);
+  el.textContent = msg;
+  el.className = `composer-toast is-${kind}`;
+  el.hidden = false;
+  _composerToastTimer = setTimeout(() => {
+    el.hidden = true;
+  }, 2600);
+}
+
+function extractBaseModelName(modelStr) {
+  const raw = String(modelStr || "").trim();
+  if (!raw) return "";
+  return raw.replace(/\s*\([^)]*\)\s*$/, "").trim() || raw;
+}
+
+function syncComposerEffortUi() {
+  const foot = $("#composer-model-foot");
+  const nameEl = $("#composer-model-name");
+  const triggerBtn = $("#btn-effort-trigger");
+  const labelEl = $("#effort-trigger-label");
+  if (!foot || !nameEl || !triggerBtn || !labelEl) return;
+
+  const cur = parseChannel(state.activeChannel);
+  if (cur.kind !== "herdr") {
+    foot.hidden = true;
+    return;
+  }
+  const pane = getActiveHerdrPane();
+  if (!pane || (pane.agent !== "agy" && pane.agent !== "pi")) {
+    foot.hidden = true;
+    return;
+  }
+  const modelStr = String(pane.model || "").trim();
+  const baseName = extractBaseModelName(modelStr);
+  const effMatch = modelStr.toLowerCase().match(/\b(minimal|xhigh|medium|high|low|max|off)\b/);
+  const currentEffort = effMatch ? effMatch[1] : (pane.agent === "agy" ? "high" : "medium");
+
+  nameEl.textContent = baseName || (pane.agent === "pi" ? "OmO" : "AGY");
+  labelEl.textContent = currentEffort;
+  foot.hidden = false;
+
+  const listEl = $("#effort-popover-list");
+  const headEl = $("#effort-popover-head");
+  if (headEl) headEl.textContent = `${nameEl.textContent} · 추론 강도`;
+  if (listEl) {
+    const levels = pane.agent === "pi"
+      ? ["minimal", "low", "medium", "high", "xhigh", "max", "off"]
+      : ["low", "medium", "high", "xhigh"];
+    listEl.innerHTML = levels
+      .map(
+        (lv) => `
+      <button type="button" class="effort-pop-opt ${lv === currentEffort ? "is-active" : ""}" data-effort-lv="${lv}">
+        <span>${lv}</span>
+        <span>${lv === currentEffort ? "✓" : ""}</span>
+      </button>
+    `
+      )
+      .join("");
+    for (const opt of listEl.querySelectorAll("[data-effort-lv]")) {
+      opt.addEventListener("click", () => applyEffortChange(opt.dataset.effortLv));
+    }
+  }
+}
+
+async function applyEffortChange(level) {
+  const cur = parseChannel(state.activeChannel);
+  if (cur.kind !== "herdr") return;
+  $("#effort-popover")?.hidePopover?.();
+  const triggerBtn = $("#btn-effort-trigger");
+  if (triggerBtn) triggerBtn.disabled = true;
+  try {
+    const res = await api(`/api/herdr/panes/${encodeURIComponent(cur.id)}/effort`, {
+      method: "POST",
+      body: JSON.stringify({ effort: level }),
+    });
+    showComposerToast(`추론 강도 변경됨: ${res.effort || level}`, "ok");
+    const panesRes = await api("/api/herdr/panes");
+    if (Array.isArray(panesRes.panes)) {
+      state.herdrPanes = panesRes.panes;
+      syncStageHeader();
+    }
+  } catch (err) {
+    showComposerToast(err.message || "추론 강도 변경 실패", "err");
+  } finally {
+    if (triggerBtn) triggerBtn.disabled = false;
+  }
+}
+
+function renderGroupRoomsSidebar() {
+  const listEl = $("#room-list");
+  const countEl = $("#room-count");
+  if (!listEl) return;
+  const rooms = Array.isArray(state.rooms) ? state.rooms : [];
+  if (countEl) countEl.textContent = String(rooms.length);
+  if (!rooms.length) {
+    listEl.innerHTML = `<div class="agent-subline" style="padding:4px 10px 6px;">+ 눌러서 단톡방 만들기</div>`;
+    return;
+  }
+  const curMulti = isMultiSplitActive();
+  const focusedKey = curMulti ? (state.splitSlots[state.focusedSlot] || state.activeChannel) : state.activeChannel;
+  listEl.innerHTML = rooms
+    .map((r) => {
+      const chKey = `room:${r.id}`;
+      const isSel = focusedKey === chKey;
+      const st = state.roomStatuses?.[r.id];
+      const badge = st?.running ? `${st.round}/${st.max_rounds}` : `${(r.members || []).length}명`;
+      return `
+        <div class="room-sidebar-row ${isSel ? "is-selected" : ""}">
+          <button type="button" class="agent-item ${isSel ? "is-selected" : ""}" data-channel="${escapeHtml(chKey)}">
+            <span class="agent-left">
+              <span class="avatar-chip" style="${avatarStyle("#6366f1")}">💬</span>
+              <span class="agent-text"><span class="agent-name">${escapeHtml(r.name)}</span></span>
+            </span>
+            <span class="agent-tag ${st?.running ? "is-warn" : ""}">${escapeHtml(badge)}</span>
+          </button>
+          <button type="button" class="room-gear-btn" data-edit-room-id="${escapeHtml(r.id)}" title="방 설정 · 삭제" aria-label="방 설정">⚙</button>
+        </div>
+      `;
+    })
+    .join("");
+  for (const btn of listEl.querySelectorAll(".agent-item[data-channel]")) {
+    btn.addEventListener("click", () => navigateToChannel(btn.dataset.channel));
+  }
+  for (const gBtn of listEl.querySelectorAll(".room-gear-btn[data-edit-room-id]")) {
+    gBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openGroupRoomDialog(gBtn.dataset.editRoomId);
+    });
+  }
+}
+
+function renderRoomMentionBar() {
+  const bar = $("#room-mention-bar");
+  if (!bar) return;
+  const cur = parseChannel(state.activeChannel);
+  if (cur.kind !== "room") {
+    bar.hidden = true;
+    bar.innerHTML = "";
+    return;
+  }
+  const room = (state.rooms || []).find((r) => r.id === cur.id);
+  if (!room) {
+    bar.hidden = true;
+    return;
+  }
+  const members = Array.isArray(room.members) ? room.members : [];
+  const rSt = state.roomStatuses?.[cur.id];
+  const turnHtml = rSt?.running
+    ? `<span class="room-turn-pill">💬 ${escapeHtml(rSt.current_speaker || "진행 중")} (${rSt.round}/${rSt.max_rounds})</span>`
+    : "";
+  bar.hidden = false;
+  bar.innerHTML =
+    `<button type="button" class="room-mention-chip" data-mention="@all">@all</button>` +
+    members
+      .map(
+        (m) =>
+          `<button type="button" class="room-mention-chip" data-mention="@${escapeHtml(m.alias || m.label)}"><span class="room-member-dot" style="background:${escapeHtml(m.color || "#6366f1")}"></span>@${escapeHtml(m.alias || m.label)}</button>`
+      )
+      .join("") +
+    turnHtml;
+  for (const chip of bar.querySelectorAll("[data-mention]")) {
+    chip.addEventListener("click", () => {
+      const ta = $("#prompt-input");
+      if (!ta) return;
+      const ins = `${chip.dataset.mention} `;
+      ta.value = ta.value ? `${ta.value.trimEnd()} ${ins}` : ins;
+      ta.focus({ preventScroll: true });
+    });
+  }
+}
+
+let editingGroupRoomId = "";
+
+function buildAvailableRoomMembers() {
+  const agentItems = (state.agents || [])
+    .filter((a) => a.enabled)
+    .map((a) => ({
+      key: `agent:${a.id}`,
+      alias: a.name.split("(")[0].trim().replace(/\s+/g, ""),
+      label: a.name,
+      color: a.color || "#d97757",
+    }));
+  const paneItems = sortHerdrPanes(state.herdrPanes || []).map((p) => {
+    const { code, name } = splitHerdrLabel(p);
+    return {
+      key: `herdr:${p.pane_id}`,
+      alias: code || name.replace(/\s+/g, ""),
+      label: code ? `[${code}] ${name}` : name,
+      color: "#10b981",
+    };
+  });
+  const groups = [];
+  if (agentItems.length) groups.push({ title: "에이전트 (피클 · 뮤즈)", items: agentItems });
+  if (paneItems.length) groups.push({ title: "Herdr 터미널", items: paneItems });
+  return groups;
+}
+
+function openGroupRoomDialog(roomId = "") {
+  const dlg = $("#group-room-dialog");
+  const titleEl = $("#group-room-title");
+  const nameEl = $("#room-name-input");
+  const topicEl = $("#room-topic-input");
+  const modeEl = $("#room-mode-select");
+  const roundsField = $("#room-rounds-field");
+  const roundsEl = $("#room-rounds-select");
+  const pickerEl = $("#room-members-picker");
+  const delBtn = $("#btn-room-delete");
+  if (!dlg || !pickerEl) return;
+
+  editingGroupRoomId = roomId || "";
+  const room = roomId ? (state.rooms || []).find((r) => r.id === roomId) : null;
+  if (titleEl) titleEl.textContent = room ? "단톡방 설정" : "새 단톡방";
+  if (nameEl) nameEl.value = room?.name || "";
+  if (topicEl) topicEl.value = room?.topic || "";
+  if (modeEl) modeEl.value = room?.mode || "mention";
+  if (roundsEl) roundsEl.value = String(room?.max_rounds || 2);
+  if (roundsField) roundsField.hidden = (modeEl?.value || "mention") !== "debate";
+  if (delBtn) delBtn.hidden = !room;
+
+  const selectedKeys = new Set((room?.members || []).map((m) => m.key));
+  const groups = buildAvailableRoomMembers();
+  pickerEl.innerHTML = groups
+    .map(
+      (g) => `
+      <div class="room-member-group">
+        <div class="room-member-group-title">${escapeHtml(g.title)}</div>
+        <div class="room-member-group-list">
+          ${g.items
+            .map(
+              (m) => `
+            <label class="room-member-opt">
+              <input type="checkbox" class="room-member-chk" value="${escapeHtml(m.key)}"
+                data-alias="${escapeHtml(m.alias)}" data-label="${escapeHtml(m.label)}" data-color="${escapeHtml(m.color)}"
+                ${selectedKeys.has(m.key) ? "checked" : ""}>
+              <span class="room-member-dot" style="background:${escapeHtml(m.color)}"></span>
+              <span>${escapeHtml(m.label)}</span>
+            </label>
+          `
+            )
+            .join("")}
+        </div>
+      </div>
+    `
+    )
+    .join("");
+  dlg.showModal();
+}
+
+async function clearGroupRoom(roomId) {
+  if (!roomId) return;
+  if (!confirm("이 단톡방의 대화 기록만 비우고 새로 시작할까요?\n(방 멤버와 설정은 유지됩니다)")) return;
+  await api(`/api/rooms/${encodeURIComponent(roomId)}/clear`, { method: "POST" });
+}
+
+$("#room-mode-select")?.addEventListener("change", (e) => {
+  const roundsField = $("#room-rounds-field");
+  if (roundsField) roundsField.hidden = e.target.value !== "debate";
+});
+$("#btn-add-room")?.addEventListener("click", () => openGroupRoomDialog(""));
+$("#btn-clear-room")?.addEventListener("click", () => {
+  const cur = parseChannel(state.activeChannel);
+  if (cur.kind === "room") clearGroupRoom(cur.id);
+});
+$("#btn-edit-room")?.addEventListener("click", () => {
+  const cur = parseChannel(state.activeChannel);
+  if (cur.kind === "room") openGroupRoomDialog(cur.id);
+});
+$("#btn-stop-room")?.addEventListener("click", async () => {
+  const cur = parseChannel(state.activeChannel);
+  if (cur.kind === "room") {
+    await api(`/api/rooms/${encodeURIComponent(cur.id)}/stop`, { method: "POST" });
+  }
+});
+$("#btn-room-cancel")?.addEventListener("click", () => $("#group-room-dialog")?.close());
+$("#btn-room-delete")?.addEventListener("click", async () => {
+  if (!editingGroupRoomId || !confirm("이 단톡방과 대화 기록을 삭제할까요?")) return;
+  const delId = editingGroupRoomId;
+  await api(`/api/rooms/${encodeURIComponent(delId)}`, { method: "DELETE" });
+  $("#group-room-dialog")?.close();
+  if (Array.isArray(state.splitSlots)) {
+    let changed = false;
+    state.splitSlots = state.splitSlots.map((s) => {
+      if (s === `room:${delId}`) {
+        changed = true;
+        return state.herdrPanes[0] ? `herdr:${state.herdrPanes[0].pane_id}` : "all";
+      }
+      return s;
+    });
+    if (changed) {
+      savePcLayoutPrefs();
+      if (isMultiSplitActive()) renderMultiStage({ forceScroll: true });
+    }
+  }
+  if (state.activeChannel === `room:${delId}`) {
+    navigateToChannel("all");
+  }
+});
+$("#group-room-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const name = $("#room-name-input")?.value.trim() || "";
+  const topic = $("#room-topic-input")?.value.trim() || "";
+  const mode = $("#room-mode-select")?.value || "mention";
+  const max_rounds = Number($("#room-rounds-select")?.value || 2);
+  const members = $$(".room-member-chk:checked").map((el) => ({
+    key: el.value,
+    alias: el.dataset.alias || "",
+    label: el.dataset.label || "",
+    color: el.dataset.color || "#6366f1",
+  }));
+  if (!members.length) {
+    alert("최소 1명 이상의 봇을 선택해 주세요.");
+    return;
+  }
+  const payload = { name, topic, mode, max_rounds, members };
+  const res = editingGroupRoomId
+    ? await api(`/api/rooms/${encodeURIComponent(editingGroupRoomId)}`, { method: "PATCH", body: JSON.stringify(payload) })
+    : await api("/api/rooms", { method: "POST", body: JSON.stringify(payload) });
+  $("#group-room-dialog")?.close();
+  if (res.room?.id) {
+    navigateToChannel(`room:${res.room.id}`);
+  }
+});
+
+function renderPickleQrState(passkey, session) {
+  const box = $("#pickle-qr-box");
+  const statusEl = $("#pickle-qr-status");
+  const metaEl = $("#pickle-qr-meta");
+  const logoutBtn = $("#btn-pickle-qr-logout");
+  if (!box || !statusEl) return;
+
+  if (session?.connected) {
+    box.innerHTML = `<div class="pickle-qr-placeholder" style="color:#10b981;font-weight:700;">✅ 피클 실시간 연결됨</div>`;
+    statusEl.textContent = "연결 완료";
+    statusEl.className = "pickle-qr-status is-done";
+    if (metaEl) {
+      metaEl.textContent = `${session.character_name || "피클"} · room ${session.room_id || "-"}`;
+      metaEl.hidden = false;
+    }
+    if (logoutBtn) logoutBtn.hidden = false;
+    return;
+  }
+
+  if (logoutBtn) logoutBtn.hidden = true;
+  if (metaEl) metaEl.hidden = true;
+
+  if (passkey?.qr_svg) {
+    box.innerHTML = passkey.qr_svg;
+  } else {
+    box.innerHTML = `<span class="pickle-qr-placeholder">${escapeHtml(passkey?.message || "QR 발급 버튼을 눌러 주세요")}</span>`;
+  }
+  statusEl.textContent = passkey?.message || "대기 중";
+  statusEl.className = `pickle-qr-status ${passkey?.status === "error" ? "is-error" : passkey?.status === "done" ? "is-done" : ""}`;
+}
+
+async function openPickleQrDialog(agentId) {
+  state.pickleQrAgentId = agentId;
+  const dlg = $("#pickle-qr-dialog");
+  const titleEl = $("#pickle-qr-title");
+  const ag = state.agents.find((a) => a.id === agentId);
+  if (titleEl) titleEl.textContent = `${ag?.name || agentId} · 피클 패스키 QR`;
+  dlg?.showModal();
+  const res = await api(`/api/pickle/${encodeURIComponent(agentId)}/status`);
+  renderPickleQrState(res.passkey, res.session);
+}
+
+$("#btn-pickle-qr")?.addEventListener("click", () => {
+  const cur = parseChannel(state.activeChannel);
+  if (cur.kind === "agent") openPickleQrDialog(cur.id);
+});
+$("#btn-pickle-qr-start")?.addEventListener("click", async () => {
+  if (!state.pickleQrAgentId) return;
+  const res = await api(`/api/pickle/${encodeURIComponent(state.pickleQrAgentId)}/passkey/start`, { method: "POST" });
+  renderPickleQrState(res.passkey, res.session);
+});
+$("#btn-pickle-qr-logout")?.addEventListener("click", async () => {
+  if (!state.pickleQrAgentId || !confirm("이 에이전트의 피클 연결을 해제할까요?")) return;
+  const res = await api(`/api/pickle/${encodeURIComponent(state.pickleQrAgentId)}/logout`, { method: "POST" });
+  renderPickleQrState(null, res.session);
+});
+$("#btn-pickle-qr-close")?.addEventListener("click", () => $("#pickle-qr-dialog")?.close());

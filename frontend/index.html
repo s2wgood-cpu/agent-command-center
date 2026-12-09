@@ -102,6 +102,15 @@
         <nav id="agent-list" class="agent-list"></nav>
 
         <div class="sidebar-section-head">
+          <span class="sidebar-label">단톡방</span>
+          <div class="sidebar-section-actions">
+            <span id="room-count" class="sidebar-count">0</span>
+            <button id="btn-add-room" type="button" class="sidebar-mini-btn" title="새 단톡방 만들기" aria-label="새 단톡방 만들기">+</button>
+          </div>
+        </div>
+        <nav id="room-list" class="agent-list room-list"></nav>
+
+        <div class="sidebar-section-head">
           <span class="sidebar-label">Herdr 터미널</span>
           <span id="herdr-count" class="sidebar-count">0</span>
         </div>
@@ -128,6 +137,10 @@
 
           <div class="stage-actions">
             <span id="conv-usage-pill" class="conv-usage-pill" hidden></span>
+            <button type="button" id="btn-pickle-qr" class="btn btn-quiet btn-sm" title="피클 패스키 QR 연결" hidden>🔑 피클 QR 연결</button>
+            <button type="button" id="btn-clear-room" class="btn btn-quiet btn-sm" title="단톡방 대화 기록 비우기 (/new)" hidden>새 대화</button>
+            <button type="button" id="btn-edit-room" class="btn btn-quiet btn-sm" title="단톡방 설정" hidden>방 설정</button>
+            <button type="button" id="btn-stop-room" class="btn btn-danger-soft btn-sm" title="단톡방 토론 중단" hidden>토론 중단</button>
             <button type="button" id="btn-switch-account" class="btn btn-ghost btn-sm" title="이 터미널의 계정을 바꾸고 대화는 그대로 이어가기" hidden>계정 전환</button>
             <button type="button" id="btn-stop-herdr" class="btn btn-danger-soft btn-sm" title="작업 중단 (Esc 1회 전송)" hidden>중단</button>
             <button type="button" id="btn-view-terminal" class="btn btn-quiet btn-sm" hidden>터미널 보기</button>
@@ -178,6 +191,8 @@
 
         <footer class="composer-wrap">
           <form id="composer-form" class="composer">
+            <div id="composer-toast" class="composer-toast" role="status" aria-live="polite" hidden></div>
+            <div id="room-mention-bar" class="room-mention-bar" hidden></div>
             <div id="broadcast-bar" class="broadcast-bar" hidden></div>
             <div id="attachment-strip" class="attachment-strip" hidden></div>
 
@@ -228,6 +243,20 @@
                   <path d="M20 4v7a4 4 0 0 1-4 4H4"/>
                 </svg>
               </button>
+            </div>
+            <div id="composer-model-foot" class="composer-model-foot" hidden>
+              <span id="composer-model-name" class="composer-model-name"></span>
+              <span class="composer-model-sep" aria-hidden="true">·</span>
+              <button type="button" id="btn-effort-trigger" class="effort-inline-trigger" popovertarget="effort-popover" aria-label="추론 강도(Effort) 변경" aria-expanded="false" title="추론 강도(Effort) 변경">
+                <span id="effort-trigger-label" class="effort-trigger-label">high</span>
+                <svg class="effort-trigger-caret" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M18 15l-6-6-6 6"/>
+                </svg>
+              </button>
+              <div id="effort-popover" popover="auto" class="popover-menu effort-popover" role="menu" aria-label="추론 강도(Effort) 선택">
+                <div id="effort-popover-head" class="effort-popover-head"></div>
+                <div id="effort-popover-list" class="effort-popover-list"></div>
+              </div>
             </div>
           </form>
         </footer>
@@ -313,6 +342,8 @@
           <span>드라이버</span>
           <select id="f-driver">
             <option value="local_agy">로컬 AGY / Herdr</option>
+            <option value="muse_ws">메타 뮤즈 실시간 (WS)</option>
+            <option value="pickle_sse">피클 실시간 (SSE + 패스키)</option>
             <option value="git_poll">Git 전달함 감시</option>
           </select>
         </label>
@@ -531,6 +562,13 @@
         <span>추가 지시 (선택)</span>
         <input type="text" id="relay-note-input" placeholder="예: 위 내용 검토해줘">
       </label>
+      <div id="relay-room-options" class="relay-room-options" hidden>
+        <label class="checkbox-inline relay-room-check">
+          <input type="checkbox" id="relay-room-trigger-chk">
+          <span>올리자마자 다른 봇들도 바로 답장·토론 시작</span>
+        </label>
+        <div class="relay-room-hint">원래 봇 이름 그대로 단톡방에 올라갑니다.</div>
+      </div>
       <div class="dialog-actions">
         <button type="button" id="btn-relay-cancel" class="btn btn-quiet">취소</button>
         <div class="spacer"></div>
@@ -562,6 +600,86 @@
     </div>
   </dialog>
 
-  <script type="module" src="/static/app.js?v=portable-v7"></script>
+  <dialog id="pickle-qr-dialog" class="pickle-qr-dialog" closedby="any" aria-labelledby="pickle-qr-title">
+    <div class="dialog-head">
+      <h1 id="pickle-qr-title">피클 패스키 QR 연결</h1>
+      <form method="dialog">
+        <button type="submit" value="cancel" class="icon-btn" aria-label="닫기">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+            <path d="M18 6L6 18M6 6l12 12"/>
+          </svg>
+        </button>
+      </form>
+    </div>
+    <div class="dialog-body pickle-qr-body">
+      <ol class="pickle-qr-steps">
+        <li>폰 피클 앱 → <strong>나의 피클 → 계정 보호 → 패스키 추가</strong></li>
+        <li>맥과 폰의 <strong>블루투스</strong>를 켜 주세요</li>
+        <li>아래 QR을 폰 카메라로 스캔하고 Face ID/지문 인증 완료</li>
+      </ol>
+      <div id="pickle-qr-box" class="pickle-qr-box">
+        <span class="pickle-qr-placeholder">QR 준비 중…</span>
+      </div>
+      <div id="pickle-qr-status" class="pickle-qr-status">대기 중</div>
+      <div id="pickle-qr-meta" class="pickle-qr-meta" hidden></div>
+      <div class="dialog-actions">
+        <button type="button" id="btn-pickle-qr-logout" class="btn btn-danger-soft" hidden>연결 해제</button>
+        <div class="spacer"></div>
+        <button type="button" id="btn-pickle-qr-start" class="btn btn-primary">새 QR 발급</button>
+        <button type="button" id="btn-pickle-qr-close" class="btn btn-quiet">닫기</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="group-room-dialog" class="group-room-dialog" closedby="any" aria-labelledby="group-room-title">
+    <div class="dialog-head">
+      <h1 id="group-room-title">새 단톡방</h1>
+      <form method="dialog">
+        <button type="submit" value="cancel" class="icon-btn" aria-label="닫기">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+            <path d="M18 6L6 18M6 6l12 12"/>
+          </svg>
+        </button>
+      </form>
+    </div>
+    <form id="group-room-form" class="dialog-body" method="dialog">
+      <label>
+        <span>방 이름</span>
+        <input type="text" id="room-name-input" required maxlength="48" placeholder="예: 봇 회의실">
+      </label>
+      <div class="form-grid">
+        <label>
+          <span>대화 모드</span>
+          <select id="room-mode-select">
+            <option value="mention">형 지목형 (1바퀴)</option>
+            <option value="debate">토론 모드 (자동 티키타카)</option>
+          </select>
+        </label>
+        <label id="room-rounds-field" hidden>
+          <span>최대 바퀴</span>
+          <select id="room-rounds-select">
+            <option value="2">2바퀴</option>
+            <option value="3">3바퀴</option>
+          </select>
+        </label>
+      </div>
+      <label>
+        <span>주제 / 목적 (선택)</span>
+        <input type="text" id="room-topic-input" maxlength="160" placeholder="예: 오늘 할 일 정리 및 아이디어 비교">
+      </label>
+      <div>
+        <div class="room-members-label">초대할 봇 선택</div>
+        <div id="room-members-picker" class="room-members-picker scroller"></div>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" id="btn-room-delete" class="btn btn-danger-soft" hidden>방 삭제</button>
+        <div class="spacer"></div>
+        <button type="button" id="btn-room-cancel" class="btn btn-quiet">취소</button>
+        <button type="submit" id="btn-room-save" class="btn btn-primary">저장</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="/static/app.js?v=portable-v8"></script>
 </body>
 </html>

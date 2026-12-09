@@ -62,7 +62,8 @@ def test_portable_app_bootstrap_and_removed_personal_routes(tmp_path: Path, monk
         route_paths = {getattr(r, "path", "") for r in app.routes}
         cockpit_routes = {p for p in route_paths if p.startswith("/api/cockpit")}
         assert cockpit_routes == {"/api/cockpit/state"}
-        assert "/api/agents/{agent_id}/sync-web" not in route_paths
+        assert "/api/agents/{agent_id}/sync-web" in route_paths
+        assert "/api/rooms" in route_paths
 
 
 def test_frontend_js_syntax() -> None:

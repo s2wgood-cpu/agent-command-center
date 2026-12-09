@@ -46,11 +46,21 @@ ALLOWED_HERDR_KEYS = {
     "Ctrl+c",
 }
 EFFORT_LEVEL_CHOICES = ("minimal", "low", "medium", "high", "xhigh", "max", "off")
-ALLOWED_SLASH_COMMANDS = {"/usage", "/model", "/new", "/clear", "/compact", "/efforts"}
+AGY_EFFORT_LEVEL_CHOICES = ("low", "medium", "high", "xhigh")
+ALLOWED_SLASH_COMMANDS = {"/usage", "/model", "/new", "/clear", "/compact", "/efforts", "/effort"}
 ALLOWED_SLASH_COMMANDS_BY_AGENT: dict[str, set[str]] = {
-    "agy": {"/usage", "/model", "/new", "/clear", "/compact"},
+    "agy": {"/usage", "/model", "/new", "/clear", "/compact", "/effort"},
     "pi": {"/model", "/new", "/compact", "/efforts"},
 }
+
+
+def extract_pane_effort(model_str: str) -> str:
+    """Extract normalized effort token (`low|medium|high|xhigh|minimal|max|off`) from a pane model string."""
+    txt = str(model_str or "").strip().lower()
+    if not txt:
+        return ""
+    m = re.search(r"\b(minimal|xhigh|medium|high|low|max|off)\b", txt)
+    return m.group(1) if m else ""
 
 
 def parse_slash_command(raw: str | None) -> tuple[str, str]:
@@ -3058,6 +3068,134 @@ def extract_shell_output(before_screen: str, after_screen: str, sent_cmd: str) -
         candidate.pop()
 
     return "\n".join(candidate).strip()
+
+
+_EFFORT_REJECT_RE = re.compile(
+    r"(?:isn['’]t\s+adjustable|not\s+adjustable|not\s+supported|unsupported|cannot|invalid|error)",
+    re.I,
+)
+
+
+def _inspect_agy_effort_result(screen_text: str, target_level: str) -> tuple[bool, str, str, str]:
+    """Parse `agy` `/effort` terminal response and footer to verify actual change or rejection."""
+    clean = ANSI_RE.sub("", screen_text or "")
+    lines = [ln.rstrip() for ln in clean.splitlines() if ln.strip()]
+
+    last_cmd_idx = -1
+    for i, ln in enumerate(lines):
+        if re.match(r"^\s*[>❯]\s*/effort\b", ln):
+            last_cmd_idx = i
+
+    if last_cmd_idx >= 0:
+        tail = lines[last_cmd_idx + 1 :]
+        resp_lines: list[str] = []
+        for ln in tail:
+            if re.match(r"^\s*[─═-]{6,}\s*$", ln):
+                break
+            resp_lines.append(ln)
+    else:
+        non_div = [ln for ln in lines if not re.match(r"^\s*[─═-]{6,}\s*$", ln)]
+        resp_lines = non_div[-8:]
+
+    resp_block = "\n".join(resp_lines)
+    new_model = extract_pane_model_from_screen(screen_text, agent_kind="agy")
+    applied = extract_pane_effort(new_model)
+
+    if resp_block and _EFFORT_REJECT_RE.search(resp_block):
+        reason = ""
+        for ln in resp_lines:
+            stripped = ln.strip()
+            if "⎿" in stripped or _EFFORT_REJECT_RE.search(stripped):
+                reason = stripped.lstrip("⎿").strip()
+                break
+        return False, applied, new_model, f"Effort 변경 불가: {reason or '지원되지 않는 모델입니다.'}"
+
+    confirmed_match = re.search(rf"Effort\s+set\s+to\s+{re.escape(target_level)}\b", resp_block, re.I)
+    confirmed = (applied == target_level) or (bool(confirmed_match) and not applied)
+    detail = confirmed_match.group(0) if confirmed_match else (f"Effort set to {applied}" if applied else "")
+    return confirmed, applied, new_model, detail
+
+
+async def set_herdr_pane_effort(pane_id: str, level: str) -> dict[str, Any]:
+    """Set reasoning effort directly for an idle `agy` (`/effort <lv>`) or `pi` (`/efforts <lv>`) pane."""
+    lv = str(level or "").strip().lower()
+    pane = await asyncio.to_thread(find_herdr_pane_by_id, pane_id)
+    if not pane:
+        return {"ok": False, "error": f"Herdr `{pane_id}` 팬을 찾지 못했습니다."}
+    agent_kind = str(pane.get("agent") or "").strip()
+    if agent_kind == "agy":
+        if lv not in AGY_EFFORT_LEVEL_CHOICES:
+            return {"ok": False, "error": f"agy에서 지원하지 않는 Effort입니다: {lv} (low, medium, high, xhigh)"}
+    elif agent_kind == "pi":
+        if lv not in EFFORT_LEVEL_CHOICES:
+            return {"ok": False, "error": f"OmO에서 지원하지 않는 Effort입니다: {lv}"}
+    else:
+        return {"ok": False, "error": "agy 또는 OmO 터미널에서만 Effort를 변경할 수 있습니다."}
+
+    if pane.get("agent_status") == "working":
+        return {"ok": False, "error": "에이전트 작업 중에는 Effort를 변경할 수 없습니다."}
+
+    prev_effort = extract_pane_effort(str(pane.get("model") or ""))
+
+    if agent_kind == "pi":
+        res = await run_herdr_slash_command(pane_id, f"/efforts {lv}")
+        if not res.get("ok"):
+            return res
+        invalidate_pane_model_cache(pane_id)
+        scr_res = await asyncio.to_thread(read_herdr_pane, pane_id, 10)
+        screen_txt = scr_res.get("text", "") if scr_res.get("ok") else ""
+        new_model = extract_pane_model_from_screen(screen_txt, agent_kind="pi") or str(pane.get("model") or "")
+        applied = extract_pane_effort(new_model) or lv
+        return {
+            "ok": True,
+            "pane_id": pane_id,
+            "effort": applied,
+            "previous_effort": prev_effort,
+            "model": new_model,
+            "confirmed_text": f"Effort set to {applied}",
+        }
+
+    machine, raw_id = parse_herdr_pane_id(pane_id)
+    confirmed = False
+    applied = ""
+    new_model = ""
+    detail = ""
+    async with _pane_lock(pane_id):
+        rc1, _, err1 = await _run_herdr_cmd(_herdr_cmd_args(machine, ["pane", "send-text", raw_id, f"/effort {lv}"]))
+        if rc1 != 0:
+            return {"ok": False, "error": err1 or "/effort 명령 입력 실패"}
+        await asyncio.sleep(0.15)
+        rc2, _, err2 = await _run_herdr_cmd(_herdr_cmd_args(machine, ["pane", "send-keys", raw_id, "Enter"]))
+        if rc2 != 0:
+            return {"ok": False, "error": err2 or "Enter 키 전송 실패"}
+        await asyncio.sleep(0.85)
+        scr_res = await asyncio.to_thread(read_herdr_pane, pane_id, 16)
+        screen_txt = scr_res.get("text", "") if scr_res.get("ok") else ""
+        confirmed, applied, new_model, detail = _inspect_agy_effort_result(screen_txt, lv)
+        if not confirmed and not detail.startswith("Effort 변경 불가:"):
+            await asyncio.sleep(0.55)
+            scr_res2 = await asyncio.to_thread(read_herdr_pane, pane_id, 16)
+            screen_txt2 = scr_res2.get("text", "") if scr_res2.get("ok") else ""
+            confirmed, applied, new_model, detail = _inspect_agy_effort_result(screen_txt2, lv)
+
+    invalidate_pane_model_cache(pane_id)
+    if machine:
+        _REMOTE_PANES_CACHE.pop(machine, None)
+
+    if not confirmed:
+        return {
+            "ok": False,
+            "error": detail or f"Effort 변경이 터미널에서 확인되지 않았습니다 (요청: {lv}, 현재: {applied or prev_effort or '알 수 없음'}).",
+        }
+
+    return {
+        "ok": True,
+        "pane_id": pane_id,
+        "effort": applied or lv,
+        "previous_effort": prev_effort,
+        "model": new_model or str(pane.get("model") or ""),
+        "confirmed_text": detail,
+    }
 
 
 async def run_herdr_slash_command(
