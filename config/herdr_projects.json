@@ -26,5 +26,12 @@
     "pane_label": "agent-command-center",
     "cwd": "F:\\agent-command-center",
     "launch_agy": true
+  },
+  {
+    "label": "Agent Muse",
+    "tab_label": "에이전트 뮤즈",
+    "pane_label": "Agent Muse",
+    "cwd": "F:\\agent-muse",
+    "launch_agy": true
   }
 ]
