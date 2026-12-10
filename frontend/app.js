@@ -2186,6 +2186,9 @@ function mergeHerdrWithHistory(dbMsgs, histMsgs) {
   const dedupeKey = (msg) => {
     const prefix = msg.sender === "user" ? "u" : "a";
     const norm = String(msg.content || "")
+      .replace(/^\s*(?:[▸▶▼▾]\s*)?Thought for[^\n]*(?:\n+|$)/i, "")
+      .replace(/(^|\n)\s*#{1,6}\s+/g, "$1")
+      .replace(/[`*_~]/g, "")
       .replace(/\s*\[첨부 파일:[^\]]*\]\s*$/g, "")
       .replace(/\s+/g, " ")
       .trim()

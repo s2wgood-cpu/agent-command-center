@@ -156,6 +156,18 @@ class ConnectionManager:
                     self.clients.discard(ws)
 
 
+_THOUGHT_BANNER_RE = re.compile(r"^\s*(?:[▸▶▼▾]\s*)?Thought for[^\n]*(?:\n+|$)", re.IGNORECASE)
+_MD_HEADING_RE = re.compile(r"(^|\n)\s*#{1,6}\s+")
+
+
+def _normalize_reply_for_dedupe(text: str) -> str:
+    """Normalize terminal-captured and transcript replies so duplicates match."""
+    cleaned = _THOUGHT_BANNER_RE.sub("", str(text or ""))
+    cleaned = _MD_HEADING_RE.sub(r"\1", cleaned)
+    cleaned = re.sub(r"[`*_~]", "", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 class HubRuntime:
     """Shared runtime orchestrating storage, config, drivers, and GitWatcher."""
 
@@ -383,7 +395,7 @@ class HubRuntime:
                 if self.storage.has_message_for_transcript_step(channel_id, session_id, reply_step) or (
                     latest_msg
                     and latest_msg["status"] == "done"
-                    and latest_msg["content"].strip() == reply_text.strip()
+                    and _normalize_reply_for_dedupe(latest_msg["content"]) == _normalize_reply_for_dedupe(reply_text)
                 ):
                     continue
 

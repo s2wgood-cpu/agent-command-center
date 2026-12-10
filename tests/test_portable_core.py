@@ -351,3 +351,18 @@ def test_new_conversation_keeps_reset_guard_and_skips_old_session_fallback(tmp_p
     assert panes_stale_herdr[0]["session_id"] == ""
     assert panes_stale_herdr[0]["transcript_usage"]["user_turns"] == 0
     assert panes_stale_herdr[0]["transcript_usage"]["level"] == "ok"
+
+
+def test_normalize_reply_for_dedupe_matches_terminal_and_transcript() -> None:
+    from backend.server import _normalize_reply_for_dedupe
+
+    terminal_reply = (
+        "▸ Thought for 3s, 140 tokens\n\n"
+        "  ㅎㅎ 잘 작동하는 걸 보니 기분이 좋네요! 😊\n\n"
+        "  현재 agent-muse 프로젝트에서 Meta Muse(WEEK's Muse)와 바로 연결되어 있습니다."
+    )
+    transcript_reply = (
+        "ㅎㅎ 잘 작동하는 걸 보니 기분이 좋네요! 😊\n\n"
+        "현재 `agent-muse` 프로젝트에서 Meta Muse(`WEEK's Muse`)와 바로 연결되어 있습니다."
+    )
+    assert _normalize_reply_for_dedupe(terminal_reply) == _normalize_reply_for_dedupe(transcript_reply)
