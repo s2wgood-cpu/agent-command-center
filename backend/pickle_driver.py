@@ -32,6 +32,8 @@ _PASSKEY_ASSETS: dict[tuple[str, str], str] = {
     ("darwin", "amd64"): "aigit-passkey-darwin-x64",
     ("linux", "x86_64"): "aigit-passkey-linux-x64",
     ("linux", "amd64"): "aigit-passkey-linux-x64",
+    ("windows", "amd64"): "aigit-passkey-win32-x64.exe",
+    ("windows", "x86_64"): "aigit-passkey-win32-x64.exe",
 }
 
 IOS_PROFILE: dict[str, str] = {
@@ -756,7 +758,8 @@ class PickleDriver:
         return asset
 
     def _helper_bin_path(self) -> Path:
-        return self.bin_dir / "aigit-passkey"
+        suffix = ".exe" if platform.system().lower() == "windows" else ""
+        return self.bin_dir / f"aigit-passkey{suffix}"
 
     @staticmethod
     def _matches_helper_version(bin_path: Path) -> bool:
