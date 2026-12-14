@@ -5,7 +5,75 @@ const PC_FOCUSED_SLOT_STORAGE_KEY = "acc_pc_focused_slot_v1";
 const PC_WORKSPACES_STORAGE_KEY = "acc_pc_workspaces_v1";
 const PC_ACTIVE_WS_STORAGE_KEY = "acc_pc_active_ws_v1";
 const SOUND_STORAGE_KEY = "acc_sound_enabled_v1";
+const READ_SCALE_STORAGE_KEY = "acc_read_scale_v1";
 const BASE_DOC_TITLE = "지휘실 — Agent Command Center";
+const MSG_COLLAPSE_THRESHOLD_PX = 360;
+const _msgExpandState = new Map();
+const _codeExpandState = new Map();
+const MAX_TOGGLE_STATE_CACHE = 500;
+
+function _rememberToggleState(map, key, val) {
+  if (!key) return;
+  if (map.has(key)) map.delete(key);
+  map.set(key, Boolean(val));
+  if (map.size > MAX_TOGGLE_STATE_CACHE) {
+    map.delete(map.keys().next().value);
+  }
+}
+
+function _hashMsgText(str) {
+  const s = String(str ?? "");
+  let h = 2166136261;
+  const step = s.length > 512 ? Math.ceil(s.length / 256) : 1;
+  for (let i = 0; i < s.length; i += step) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `${s.length}:${(h >>> 0).toString(36)}`;
+}
+
+function getMsgCollapseKey(m, channelKey, visibleIdx) {
+  const scope = String(m?.channel_id || channelKey || "");
+  if (m?.id !== undefined && m?.id !== null && String(m.id) !== "") {
+    return `id:${scope}:${String(m.id)}`;
+  }
+  const ts = m?.created_at ? String(m.created_at) : `i${visibleIdx}`;
+  return `hash:${scope}:${ts}:${_hashMsgText(m?.content || "")}`;
+}
+
+function loadSavedReadScale() {
+  try {
+    return localStorage.getItem(READ_SCALE_STORAGE_KEY) === "large" ? "large" : "normal";
+  } catch {
+    return "normal";
+  }
+}
+
+function applyReadScale(scale, { persist = false, remeasure = false } = {}) {
+  const next = scale === "large" ? "large" : "normal";
+  document.body.dataset.readScale = next;
+  const btn = $("#btn-read-scale");
+  if (btn) {
+    const isLarge = next === "large";
+    btn.setAttribute("aria-pressed", String(isLarge));
+    btn.classList.toggle("is-large", isLarge);
+    btn.title = isLarge
+      ? "글자 크기 전환 (현재: 크게 → 보통)"
+      : "글자 크기 전환 (현재: 보통 → 크게)";
+    const glyph = btn.querySelector(".read-scale-glyph");
+    if (glyph) glyph.textContent = isLarge ? "가+" : "가";
+  }
+  if (persist) {
+    try {
+      localStorage.setItem(READ_SCALE_STORAGE_KEY, next);
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
+  }
+  if (remeasure) {
+    remeasureVisibleFeedsCollapse();
+  }
+}
 
 let soundEnabled = (() => {
   try {
@@ -131,7 +199,7 @@ const state = {
   uploadingAttachments: [],
   fileRoots: [],
   currentFileDir: "",
-  fileViewer: { rawMode: false, data: null },
+  fileViewer: { rawMode: false, gallery: [], galleryIndex: -1, data: null },
   liveStreams: {},
   herdrHistory: {},
   herdrQuestions: {},
@@ -162,6 +230,16 @@ const QUICK_PROMPTS = {
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => [...document.querySelectorAll(sel)];
+
+function safeShowModal(dlg) {
+  if (!dlg || !dlg.isConnected || typeof dlg.showModal !== "function" || dlg.open) return;
+  try {
+    if (dlg.matches?.(":popover-open")) return;
+  } catch {}
+  try {
+    dlg.showModal();
+  } catch {}
+}
 
 // Polyfill fallback for popover attribute if missing
 if (!Object.hasOwn(HTMLElement.prototype, "popover")) {
@@ -213,11 +291,45 @@ function escapeHtml(str) {
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
 }
 
-const VIEWABLE_PATH_RE = /^(\/home\/|\/Users\/|\/mnt\/|\/tmp\/|\/var\/|\/opt\/)[^\s"'<>]+?\.(md|markdown|mdx|png|jpe?g|webp|gif|svg|pdf|mp4|webm|mov|m4a|mp3|wav|txt|json|jsonl|ya?ml|py|js|ts|css|html|sh|log|sql|apk|aab|zip|tgz|gz|7z|dmg|pkg|ipa|xlsx|xls|docx|pptx|csv)(#[^\s]*)?$/i;
+function _unescapeBasicHtml(str) {
+  return String(str ?? "")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#39;", "'")
+    .replaceAll("&amp;", "&");
+}
+
+function safeHttpUrl(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s || /[\x00-\x1f\x7f\\"'<>]/.test(s)) return "";
+  if (s.startsWith("/")) {
+    if (s.startsWith("//") || s.startsWith("/\\")) return "";
+    try {
+      const u = new URL(s, "http://ACC_ORIGIN.invalid");
+      return u.hostname === "acc_origin.invalid" ? `${u.pathname}${u.search}${u.hash}` : "";
+    } catch {
+      return "";
+    }
+  }
+  if (/^https?:\/\//i.test(s)) {
+    try {
+      const u = new URL(s);
+      return u.protocol === "http:" || u.protocol === "https:" ? u.href : "";
+    } catch {
+      return "";
+    }
+  }
+  return "";
+}
+
+const VIEWABLE_PATH_RE = /^(\/home\/|\/Users\/|\/mnt\/|\/tmp\/|\/var\/|\/opt\/)[^\s"'<>\\]+?\.(md|markdown|mdx|png|jpe?g|webp|gif|svg|pdf|mp4|webm|mov|m4a|mp3|wav|txt|json|jsonl|ya?ml|py|js|ts|css|html|sh|log|sql|apk|aab|zip|tgz|gz|7z|dmg|pkg|ipa|xlsx|xls|docx|pptx|csv)(#[^\s"'<>\\]*)?$/i;
 const DIRECT_DOWNLOAD_EXT_RE = /\.(apk|aab|zip|tgz|tar\.gz|gz|7z|rar|dmg|pkg|ipa|exe|msi|bin|xlsx|xls|docx|pptx)$/i;
+const PICKLE_ATTACHMENT_PATH_RE = /^\/api\/pickle\/[a-zA-Z0-9_-]+\/attachment\?[^\s"'<>\\]+$/;
 
 function triggerFileDownload(url, filename = "") {
   const a = document.createElement("a");
@@ -230,8 +342,12 @@ function triggerFileDownload(url, filename = "") {
 }
 
 function isLocalViewablePath(raw) {
-  const s = String(raw ?? "").trim();
-  return s.startsWith("file:///") || VIEWABLE_PATH_RE.test(s);
+  let s = String(raw ?? "").trim();
+  if (s.startsWith("file://")) s = s.slice(7);
+  if (!s || /[\x00-\x1f\x7f\\]/.test(s)) return false;
+  const pathOnly = s.split("#")[0];
+  if (/(^|\/)\.\.(\/|$)/.test(pathOnly)) return false;
+  return VIEWABLE_PATH_RE.test(s);
 }
 
 function cleanLocalPathAttr(raw) {
@@ -242,53 +358,79 @@ function cleanLocalPathAttr(raw) {
 
 function formatInlineMd(escapedLine) {
   let s = escapedLine;
+  const tokens = [];
+  const tokPrefix = `\u0002MDT_${Math.random().toString(36).slice(2, 10)}_`;
+  const pushToken = (html) => {
+    const idx = tokens.length;
+    tokens.push(html);
+    return `${tokPrefix}${idx}\u0003`;
+  };
+
   // Inline code (clickable chip if it's a viewable whitelisted path)
-  const codeTokens = [];
   s = s.replace(/`([^`]+)`/g, (_, code) => {
-    const idx = codeTokens.length;
-    if (isLocalViewablePath(code)) {
-      const clean = cleanLocalPathAttr(code);
+    const rawCode = _unescapeBasicHtml(code);
+    if (isLocalViewablePath(rawCode)) {
+      const clean = cleanLocalPathAttr(rawCode);
       const isDl = DIRECT_DOWNLOAD_EXT_RE.test(clean);
       const label = isDl ? `⬇️ ${code}` : code;
       const tip = isDl ? `클릭하여 바로 다운로드: ${clean}` : clean;
-      codeTokens.push(
-        `<button type="button" class="file-link-chip" data-file-path="${clean}" title="${tip}">${label}</button>`
+      return pushToken(
+        `<button type="button" class="file-link-chip" data-file-path="${escapeHtml(clean)}" title="${escapeHtml(tip)}">${label}</button>`
       );
-    } else {
-      codeTokens.push(`<code>${code}</code>`);
     }
-    return `@@CODE${idx}@@`;
+    return pushToken(`<code>${code}</code>`);
   });
+
   // Markdown images ![alt](path)
   s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, src) => {
-    const cleanSrc = String(src || "").replace(/&amp;/g, "&");
-    if (cleanSrc.startsWith("/api/pickle/") && cleanSrc.includes("/attachment?")) {
+    const cleanSrc = _unescapeBasicHtml(src);
+    if (PICKLE_ATTACHMENT_PATH_RE.test(cleanSrc) && !cleanSrc.includes("..")) {
       const thumbUrl = cleanSrc.includes("thumb=") ? cleanSrc : `${cleanSrc}&thumb=1`;
-      return `<button type="button" class="inline-img-btn" data-remote-img-url="${escapeHtml(cleanSrc)}" data-remote-img-alt="${escapeHtml(alt || "이미지")}" title="${alt || "클릭하여 원본 보기"}"><img src="${escapeHtml(thumbUrl)}" alt="${alt}" loading="lazy"></button>`;
+      const altText = _unescapeBasicHtml(alt) || "이미지";
+      return pushToken(
+        `<button type="button" class="inline-img-btn" data-remote-img-url="${escapeHtml(cleanSrc)}" data-remote-img-alt="${escapeHtml(altText)}" title="${escapeHtml(altText || "클릭하여 원본 보기")}"><img src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(altText)}" loading="lazy"></button>`
+      );
     }
-    if (isLocalViewablePath(src)) {
-      const clean = cleanLocalPathAttr(src);
+    if (isLocalViewablePath(cleanSrc)) {
+      const clean = cleanLocalPathAttr(cleanSrc);
       const rawUrl = `/api/files/raw?path=${encodeURIComponent(clean)}`;
-      return `<button type="button" class="inline-img-btn" data-file-path="${clean}" title="${alt || clean}"><img src="${rawUrl}" alt="${alt}" loading="lazy"></button>`;
+      const altText = _unescapeBasicHtml(alt);
+      return pushToken(
+        `<button type="button" class="inline-img-btn" data-file-path="${escapeHtml(clean)}" title="${escapeHtml(altText || clean)}"><img src="${escapeHtml(rawUrl)}" alt="${escapeHtml(altText)}" loading="lazy"></button>`
+      );
     }
-    return `<span class="file-link-chip">${alt || src}</span>`;
+    return pushToken(`<span class="file-link-chip">${alt || escapeHtml(cleanSrc)}</span>`);
   });
+
   // Local file:// markdown links -> clickable chip opening #file-dialog or direct download
   s = s.replace(/\[([^\]]+)\]\((file:\/\/\/[^\s)]+)\)/g, (_, label, path) => {
-    const clean = cleanLocalPathAttr(path);
+    const rawPath = _unescapeBasicHtml(path);
+    const decodedLabel = _unescapeBasicHtml(label);
+    const renderedLabel = label.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    if (!isLocalViewablePath(rawPath)) {
+      return pushToken(`<span class="file-link-chip">${renderedLabel}</span>`);
+    }
+    const clean = cleanLocalPathAttr(rawPath);
     const isDl = DIRECT_DOWNLOAD_EXT_RE.test(clean);
-    const text = isDl && !label.startsWith("⬇") ? `⬇️ ${label}` : label;
+    const text = isDl && !decodedLabel.startsWith("⬇") ? `⬇️ ${label}` : label;
     const tip = isDl ? `클릭하여 바로 다운로드: ${clean}` : clean;
-    return `<button type="button" class="file-link-chip" data-file-path="${clean}" title="${tip}">${text}</button>`;
+    return pushToken(
+      `<button type="button" class="file-link-chip" data-file-path="${escapeHtml(clean)}" title="${escapeHtml(tip)}">${text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")}</button>`
+    );
   });
+
   // Safe https/http links
   s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
-    return `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+    const safeUrl = safeHttpUrl(_unescapeBasicHtml(url));
+    const renderedLabel = label.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    if (!safeUrl) return renderedLabel;
+    return pushToken(`<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">${renderedLabel}</a>`);
   });
-  // Bold (allow single * inside **...**)
+
+  // Bold on prose only (outside tokenized attributes/tags)
   s = s.replace(/\*\*((?:[^*]|\*(?!\*))+?)\*\*/g, "<strong>$1</strong>");
-  // Restore code tokens
-  s = s.replace(/@@CODE(\d+)@@/g, (_, idx) => codeTokens[Number(idx)] || "");
+  const tokRe = new RegExp(`${tokPrefix}(\\d+)\\u0003`, "g");
+  s = s.replace(tokRe, (_, idx) => tokens[Number(idx)] ?? "");
   return s;
 }
 
@@ -375,68 +517,90 @@ function resetTextareaHeight(ta) {
   }
 }
 
-function renderMarkdown(raw) {
-  const text = String(raw ?? "").replace(/\r\n/g, "\n");
-  if (!text.trim()) return "";
-  const cached = _mdCache.get(text);
-  if (cached !== undefined) return cached;
+function measureMdIndent(line) {
+  let n = 0;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === " ") n += 1;
+    else if (ch === "\t") n += 4;
+    else break;
+  }
+  return n;
+}
 
-  // Extract fenced code blocks before escaping
-  const blocks = [];
-  const withPlaceholders = text.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, _lang, code) => {
-    const idx = blocks.length;
-    blocks.push(`<pre><code>${escapeHtml(code.replace(/\n$/, ""))}</code></pre>`);
-    return `\n@@BLOCK${idx}@@\n`;
-  });
-
-  const lines = escapeHtml(withPlaceholders).split("\n");
+function renderEscapedMdLines(lines, blocks, { bqDepth = 0 } = {}) {
   const html = [];
-  // Stack of { tag: "ul" | "ol", indent: number, hasOpenLi: boolean }
   const listStack = [];
-
-  const closeTopList = () => {
-    const top = listStack.pop();
-    if (!top) return;
-    if (top.hasOpenLi) html.push("</li>");
-    html.push(`</${top.tag}>`);
-  };
+  let bqLines = [];
 
   const closeLists = () => {
-    while (listStack.length) closeTopList();
+    while (listStack.length) {
+      const top = listStack.pop();
+      if (top.liOpen) html.push("</li>");
+      html.push(`</${top.tag}>`);
+    }
   };
 
-  const pushListItem = (tag, indent, contentHtml, startNum = 1) => {
-    // Close deeper lists
-    while (listStack.length && listStack[listStack.length - 1].indent > indent) {
-      closeTopList();
+  const flushBlockquote = () => {
+    if (!bqLines.length) return;
+    const inner = renderEscapedMdLines(bqLines, blocks, { bqDepth: bqDepth + 1 });
+    bqLines = [];
+    if (inner) html.push(`<blockquote>${inner}</blockquote>`);
+  };
+
+  const closeAll = () => {
+    flushBlockquote();
+    closeLists();
+  };
+
+  const pushListItem = (tag, indent, contentEscaped, num = 1) => {
+    while (listStack.length && indent < listStack[listStack.length - 1].indent) {
+      const top = listStack.pop();
+      if (top.liOpen) html.push("</li>");
+      html.push(`</${top.tag}>`);
     }
     const top = listStack[listStack.length - 1];
-    if (top && top.indent === indent && top.tag !== tag) {
-      closeTopList();
-    }
-    const cur = listStack[listStack.length - 1];
-    if (cur && cur.indent === indent && cur.tag === tag) {
-      if (cur.hasOpenLi) html.push("</li>");
-      html.push(`<li>${contentHtml}`);
-      cur.hasOpenLi = true;
+    if (!top || indent >= top.indent + 2) {
+      const startAttr = tag === "ol" && num !== 1 ? ` start="${num}"` : "";
+      html.push(`<${tag}${startAttr}><li>${formatInlineMd(contentEscaped)}`);
+      listStack.push({ tag, indent, liOpen: true, nextNum: num + 1 });
       return;
     }
-    // Open a new (possibly nested) list inside current <li> if any
-    const openTag = tag === "ol" && startNum !== 1 ? `<ol start="${startNum}">` : `<${tag}>`;
-    html.push(`${openTag}<li>${contentHtml}`);
-    listStack.push({ tag, indent, hasOpenLi: true });
+    if (top.tag !== tag) {
+      const popped = listStack.pop();
+      if (popped.liOpen) html.push("</li>");
+      html.push(`</${popped.tag}>`);
+      const startAttr = tag === "ol" && num !== 1 ? ` start="${num}"` : "";
+      html.push(`<${tag}${startAttr}><li>${formatInlineMd(contentEscaped)}`);
+      listStack.push({ tag, indent, liOpen: true, nextNum: num + 1 });
+      return;
+    }
+    if (top.liOpen) html.push("</li>");
+    const valAttr = tag === "ol" && num !== top.nextNum ? ` value="${num}"` : "";
+    html.push(`<li${valAttr}>${formatInlineMd(contentEscaped)}`);
+    top.liOpen = true;
+    top.nextNum = num + 1;
   };
 
   for (const line of lines) {
-    const expanded = line.replace(/\t/g, "  ");
-    const indent = expanded.match(/^(\s*)/)[1].length;
-    const trimmed = expanded.trim();
-    const blockMatch = trimmed.match(/^@@BLOCK(\d+)@@$/);
+    const trimmed = line.trim();
+    const blockMatch = trimmed.match(/^@@ACC_BLOCK_(\d+)@@$/);
     if (blockMatch) {
-      closeLists();
+      closeAll();
       html.push(blocks[Number(blockMatch[1])] || "");
       continue;
     }
+
+    if (bqDepth < 2) {
+      const bqMatch = trimmed.match(/^&gt;(?:[ \t]+(.*)|$)$/);
+      if (bqMatch) {
+        closeLists();
+        bqLines.push(bqMatch[1] ?? "");
+        continue;
+      }
+    }
+    flushBlockquote();
+
     if (!trimmed) {
       closeLists();
       continue;
@@ -446,28 +610,68 @@ function renderMarkdown(raw) {
       html.push("<hr>");
       continue;
     }
-    const hMatch = trimmed.match(/^#{1,3}\s+(.+)$/);
+    const hMatch = trimmed.match(/^(#{1,6})\s+(.+)$/);
     if (hMatch) {
       closeLists();
-      const tag = trimmed.startsWith("###") ? "h4" : "h3";
-      html.push(`<${tag}>${formatInlineMd(hMatch[1])}</${tag}>`);
+      const tag = hMatch[1].length >= 3 ? "h4" : "h3";
+      html.push(`<${tag}>${formatInlineMd(hMatch[2])}</${tag}>`);
       continue;
     }
     const ulMatch = trimmed.match(/^[-*•]\s+(.+)$/);
     if (ulMatch) {
-      pushListItem("ul", indent, formatInlineMd(ulMatch[1]));
+      pushListItem("ul", measureMdIndent(line), ulMatch[1]);
       continue;
     }
     const olMatch = trimmed.match(/^(\d+)\.\s+(.+)$/);
     if (olMatch) {
-      pushListItem("ol", indent, formatInlineMd(olMatch[2]), Number(olMatch[1]));
+      const num = Number.parseInt(olMatch[1], 10);
+      pushListItem("ol", measureMdIndent(line), olMatch[2], Number.isFinite(num) ? num : 1);
       continue;
     }
     closeLists();
-    html.push(`<p>${formatInlineMd(trimmed)}</p>`);
+    if (bqDepth === 0 && /^\*\*[^*]+\*\*:?$/.test(trimmed)) {
+      html.push(`<p class="md-subheading">${formatInlineMd(trimmed)}</p>`);
+    } else {
+      html.push(`<p>${formatInlineMd(trimmed)}</p>`);
+    }
   }
-  closeLists();
-  const out = html.join("");
+  closeAll();
+  return html.join("");
+}
+
+function renderMarkdown(raw) {
+  const text = String(raw ?? "").replace(/\r\n/g, "\n");
+  if (!text.trim()) return "";
+  const cached = _mdCache.get(text);
+  if (cached !== undefined) return cached;
+
+  // Extract fenced code blocks before escaping
+  const blocks = [];
+  const withPlaceholders = text.replace(/```([a-zA-Z0-9_.+-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = blocks.length;
+    const cleanCode = code.replace(/\n$/, "");
+    const lineCount = cleanCode ? cleanCode.split("\n").length : 0;
+    const preHtml = `<pre><code>${escapeHtml(cleanCode)}</code></pre>`;
+    if (lineCount > 12) {
+      const metaLabel = lang ? `${escapeHtml(lang)} · ${lineCount}줄` : `${lineCount}줄`;
+      blocks.push(
+        `<div class="md-code-wrap is-collapsible is-collapsed" data-code-lines="${lineCount}" data-code-idx="${idx}">`
+        + `<div class="md-code-head">`
+        + `<span class="md-code-lang">${metaLabel}</span>`
+        + `<button type="button" class="md-code-copy-btn" title="코드 복사">복사</button>`
+        + `</div>`
+        + `<div class="md-code-body">${preHtml}<div class="md-code-fade" aria-hidden="true"></div></div>`
+        + `<button type="button" class="md-code-toggle-btn" aria-expanded="false">코드 전체 보기 (${lineCount}줄)</button>`
+        + `</div>`
+      );
+    } else {
+      blocks.push(preHtml);
+    }
+    return `\n@@ACC_BLOCK_${idx}@@\n`;
+  });
+
+  const lines = escapeHtml(withPlaceholders).split("\n");
+  const out = renderEscapedMdLines(lines, blocks);
   if (_mdCache.size >= MAX_MD_CACHE) {
     _mdCache.delete(_mdCache.keys().next().value);
   }
@@ -563,6 +767,7 @@ function persistWorkspacesLocal() {
 }
 
 function syncCurrentStateIntoActiveWorkspace() {
+  if (!isDesktopViewport()) return;
   const ws = getActiveWorkspace();
   if (!ws) return;
   ws.layout = state.pcLayout;
@@ -580,6 +785,7 @@ function syncCurrentStateIntoActiveWorkspace() {
 }
 
 async function pushWorkspacesToServerNow() {
+  if (!isDesktopViewport()) return;
   if (!state.workspaces.length) return;
   const payload = normalizeWorkspacesPayload({
     tabs: state.workspaces,
@@ -592,17 +798,27 @@ async function pushWorkspacesToServerNow() {
     await api("/api/workspaces", {
       method: "PUT",
       body: sig,
+      keepalive: true,
     });
   } catch {
     _lastSentWsSig = "";
   }
 }
 
+window.addEventListener("pagehide", () => {
+  if (_wsSaveTimer) {
+    clearTimeout(_wsSaveTimer);
+    _wsSaveTimer = null;
+    pushWorkspacesToServerNow();
+  }
+});
+
 function scheduleSaveWorkspacesToServer({ immediate = false } = {}) {
   if (_wsSaveTimer) {
     clearTimeout(_wsSaveTimer);
     _wsSaveTimer = null;
   }
+  if (!isDesktopViewport()) return;
   if (immediate) {
     pushWorkspacesToServerNow();
     return;
@@ -668,7 +884,7 @@ function ensureWorkspacesInitialized(serverWorkspaces = null, { applyActiveTab =
       }
     }
   }
-  if (shouldPush) {
+  if (shouldPush && isDesktopViewport()) {
     scheduleSaveWorkspacesToServer({ immediate: false });
   }
 }
@@ -856,6 +1072,7 @@ function deleteWorkspaceTab(wsId) {
 }
 
 function savePcLayoutPrefs() {
+  if (!isDesktopViewport()) return;
   try {
     localStorage.setItem(PC_LAYOUT_STORAGE_KEY, state.pcLayout);
     localStorage.setItem(PC_SLOTS_STORAGE_KEY, JSON.stringify(state.splitSlots.slice(0, 4)));
@@ -874,6 +1091,9 @@ function isValidChannelKey(chKey) {
   const parsed = parseChannel(chKey);
   if (parsed.kind === "herdr") {
     return state.herdrPanes.some((p) => p.pane_id === parsed.id);
+  }
+  if (parsed.kind === "room") {
+    return (state.rooms || []).some((r) => r.id === parsed.id);
   }
   return state.agents.some((a) => a.enabled && a.id === parsed.id);
 }
@@ -1294,8 +1514,15 @@ function splitHerdrLabel(pane) {
   return { name, model, task, sub };
 }
 
+function safeCssColor(color, fallback = "#6366f1") {
+  const c = String(color ?? "").trim();
+  if (/^#[0-9a-fA-F]{3,8}$/.test(c) || /^var\(--[a-zA-Z0-9_-]+\)$/.test(c)) return c;
+  return fallback;
+}
+
 function avatarStyle(color) {
-  return `background: color-mix(in srgb, ${color} 18%, transparent); color: ${color};`;
+  const safe = safeCssColor(color);
+  return `background: color-mix(in srgb, ${safe} 18%, transparent); color: ${safe};`;
 }
 
 function renderSidebar() {
@@ -1475,6 +1702,7 @@ function renderSidebar() {
 
   renderGroupRoomsSidebar();
   renderBroadcastBar();
+  if (typeof syncComposerEffortBar === "function") syncComposerEffortBar();
 }
 
 function renderBroadcastBar() {
@@ -1499,40 +1727,21 @@ function syncComposerTargetBar() {
 
   if (cur.kind === "all") {
     input.placeholder = "지시나 질문 입력…";
-    return;
-  }
-
-  if (cur.kind === "room") {
+  } else if (cur.kind === "room") {
     const room = (state.rooms || []).find((r) => r.id === cur.id);
-    const rSt = state.roomStatuses?.[cur.id];
-    avatar.textContent = "💬";
-    avatar.setAttribute("style", avatarStyle("#6366f1"));
-    $("#active-agent-name").textContent = room ? room.name : "단톡방";
-    const modeLabel = room?.mode === "debate" ? `토론(최대 ${room?.max_rounds || 2}바퀴)` : "지목형";
-    $("#active-agent-meta").textContent = rSt?.running
-      ? `진행 중 (${rSt.round}/${rSt.max_rounds}바퀴) · ${rSt.current_speaker || "응답 대기"}`
-      : `${room?.members?.length || 0}명 참여 · ${modeLabel}${room?.topic ? ` · ${room.topic}` : ""}`;
-    $("#btn-health-check").disabled = true;
-    $("#btn-edit-active").disabled = true;
-    $("#auth-banner").hidden = true;
-    renderQuestionCard();
-    renderStepsBar();
-    syncComposerTargetBar();
-    syncComposerEffortUi();
-    return;
-  }
-
-  if (cur.kind === "herdr") {
+    input.placeholder = room ? `${room.name} 단톡방에 메시지 입력 (@멘션 또는 @all)…` : "단톡방에 메시지 입력…";
+  } else if (cur.kind === "herdr") {
     const pane = getActiveHerdrPane();
     const { name } = pane ? splitHerdrLabel(pane) : { name: cur.id };
     input.placeholder = pane?.agent === "shell"
       ? `${name} 터미널에 명령 입력 (예: agy -c, ls)…`
       : `${name} 에게 지시 입력…`;
-    return;
+  } else {
+    const ag = getActiveAgent();
+    input.placeholder = ag ? `${ag.name} 에게 지시 입력…` : "지시나 질문 입력…";
   }
-
-  const ag = getActiveAgent();
-  input.placeholder = ag ? `${ag.name} 에게 지시 입력…` : "지시나 질문 입력…";
+  if (typeof syncComposerEffortBar === "function") syncComposerEffortBar();
+  if (typeof renderRoomMentionBar === "function") renderRoomMentionBar();
 }
 
 function isHerdrPaneBusy(pane, channelId) {
@@ -1717,6 +1926,25 @@ function syncStageHeader() {
       }
     }
     renderConvThresholdBanner(activePane);
+    renderQuestionCard();
+    renderStepsBar();
+    syncComposerTargetBar();
+    return;
+  }
+
+  if (cur.kind === "room") {
+    const room = (state.rooms || []).find((r) => r.id === cur.id);
+    const rSt = state.roomStatuses?.[cur.id];
+    avatar.textContent = "💬";
+    avatar.setAttribute("style", avatarStyle("#6366f1"));
+    $("#active-agent-name").textContent = room ? room.name : "단톡방";
+    const modeLabel = room?.mode === "debate" ? `토론(최대 ${room?.max_rounds || 2}바퀴)` : "지목형";
+    $("#active-agent-meta").textContent = rSt?.running
+      ? `진행 중 (${rSt.round}/${rSt.max_rounds}바퀴) · ${rSt.current_speaker || "응답 대기"}`
+      : `${room?.members?.length || 0}명 참여 · ${modeLabel}${room?.topic ? ` · ${room.topic}` : ""}`;
+    $("#btn-health-check").disabled = true;
+    $("#btn-edit-active").disabled = true;
+    $("#auth-banner").hidden = true;
     renderQuestionCard();
     renderStepsBar();
     syncComposerTargetBar();
@@ -2405,8 +2633,17 @@ function buildChannelMessagesHtml(channelKey, { maxMessages = 0 } = {}) {
     ? `<div class="history-divider-pill">터미널 기존 대화 최근 ${visible.filter((m) => m.meta?.from_transcript).length}건 불러옴</div>`
     : "";
 
+  let lastAgentIdx = -1;
+  for (let i = visible.length - 1; i >= 0; i -= 1) {
+    const vm = visible[i];
+    if (vm && vm.sender !== "system" && vm.sender !== "user") {
+      lastAgentIdx = i;
+      break;
+    }
+  }
+
   const rowsHtml = visible
-    .map((m) => {
+    .map((m, idx) => {
       if (m.sender === "system") {
         return `
           <div class="msg-row is-system" data-msg-id="${m.id}">
@@ -2436,9 +2673,12 @@ function buildChannelMessagesHtml(channelKey, { maxMessages = 0 } = {}) {
       const badge = resolveSenderBadge(m.sender, m.meta);
       const errCls = m.status === "error" ? "is-error" : "";
       const liveInfo = m.status === "streaming" ? state.liveStreams[m.id] : null;
+      const isStreaming = Boolean(liveInfo) || m.status === "streaming";
       const bodyHtml = liveInfo
         ? renderLiveCardHtml(liveInfo, m.content)
         : renderMarkdown(m.content);
+      const collapseKey = getMsgCollapseKey(m, channelKey, idx);
+      const isLatestAgent = idx === lastAgentIdx;
       const roomBadgeHtml = cur.kind === "room"
         ? (m.meta?.round
           ? `<span class="msg-room-round">${escapeHtml(String(m.meta.round))}바퀴</span>`
@@ -2453,7 +2693,7 @@ function buildChannelMessagesHtml(channelKey, { maxMessages = 0 } = {}) {
         ? `<button type="button" class="msg-relay-btn msg-room-share-btn" data-share-room-msg-id="${escapeHtml(String(m.id))}" data-share-room-ch="${escapeHtml(channelKey)}" title="이 답변을 단톡방에 올리기">단톡방</button>`
         : "";
       return `
-        <article class="msg-row is-agent ${errCls}" data-msg-id="${m.id}">
+        <article class="msg-row is-agent ${errCls}" data-msg-id="${escapeHtml(String(m.id ?? ""))}" data-msg-collapse-key="${escapeHtml(collapseKey)}"${isLatestAgent ? ' data-is-latest-agent="1"' : ""}${isStreaming ? ' data-is-streaming="1"' : ""}>
           <div class="msg-header">
             <span class="avatar-chip is-sm" style="${avatarStyle(badge.color)}">${escapeHtml(badge.glyph)}</span>
             <strong>${escapeHtml(badge.label)}</strong>
@@ -2462,7 +2702,7 @@ function buildChannelMessagesHtml(channelKey, { maxMessages = 0 } = {}) {
             ${relayBtnHtml}
             ${roomShareBtnHtml}
           </div>
-          <div class="msg-doc">${bodyHtml}</div>
+          <div class="msg-doc"><div class="msg-doc-body">${bodyHtml}</div></div>
         </article>
       `;
     })
@@ -2478,18 +2718,111 @@ function buildChannelMessagesHtml(channelKey, { maxMessages = 0 } = {}) {
     const pane = getActiveHerdrPane(channelKey);
     const badge = resolveSenderBadge(pane?.display_name || cur.id);
     activeMacTailHtml = `
-      <article class="msg-row is-agent">
+      <article class="msg-row is-agent" data-is-streaming="1">
         <div class="msg-header">
           <span class="avatar-chip is-sm" style="${avatarStyle("var(--warn)")}">${escapeHtml(badge.glyph)}</span>
           <strong>${escapeHtml(badge.label)}</strong>
           <span>실시간 작업 중</span>
         </div>
-        <div class="msg-doc">${renderLiveCardHtml({ tool_label: "터미널에서 직접 작업 중…", live_tail: histInfo.live_tail })}</div>
+        <div class="msg-doc"><div class="msg-doc-body">${renderLiveCardHtml({ tool_label: "터미널에서 직접 작업 중…", live_tail: histInfo.live_tail })}</div></div>
       </article>
     `;
   }
 
   return dividerHtml + rowsHtml + activeMacTailHtml;
+}
+
+function restoreCodeWrapStates(rootEl) {
+  if (!rootEl) return;
+  const wraps = [...rootEl.querySelectorAll(".md-code-wrap.is-collapsible")];
+  wraps.forEach((wrap, fallbackIdx) => {
+    const row = wrap.closest(".msg-row");
+    const scope = row?.dataset.msgCollapseKey || rootEl.dataset.codeScopeKey || rootEl.id || "md";
+    const codeIdx = wrap.dataset.codeIdx || String(fallbackIdx);
+    const key = `${scope}:code:${codeIdx}`;
+    wrap.dataset.codeStateKey = key;
+    const expanded = Boolean(_codeExpandState.get(key));
+    wrap.classList.toggle("is-collapsed", !expanded);
+    const toggleBtn = wrap.querySelector(".md-code-toggle-btn");
+    if (toggleBtn) {
+      const lines = wrap.dataset.codeLines || "";
+      toggleBtn.setAttribute("aria-expanded", String(expanded));
+      toggleBtn.textContent = expanded ? `코드 접기 (${lines}줄)` : `코드 전체 보기 (${lines}줄)`;
+    }
+  });
+}
+
+function applySmartMessageCollapse(inner, { remeasure = false } = {}) {
+  if (!inner) return;
+  restoreCodeWrapStates(inner);
+
+  if (inner.clientWidth <= 0) {
+    inner.dataset.collapseMeasured = "0";
+    return;
+  }
+  inner.dataset.collapseMeasured = "1";
+
+  const rows = [...inner.querySelectorAll("article.msg-row.is-agent")].filter(
+    (row) => row.dataset.isStreaming !== "1" && !row.querySelector(".live-card")
+  );
+  if (!rows.length) return;
+
+  if (remeasure) {
+    for (const row of rows) {
+      row.querySelector(":scope > .msg-doc > .msg-doc-body")?.classList.remove("is-collapsed");
+    }
+  }
+
+  const measurements = rows.map((row) => {
+    const docEl = row.querySelector(":scope > .msg-doc");
+    const bodyEl = docEl?.querySelector(":scope > .msg-doc-body");
+    return {
+      row,
+      docEl,
+      bodyEl,
+      height: bodyEl ? bodyEl.scrollHeight : 0,
+    };
+  });
+
+  for (const { row, docEl, bodyEl, height } of measurements) {
+    if (!docEl || !bodyEl) continue;
+    const existingBtn = docEl.querySelector(":scope > .msg-collapse-toggle");
+    if (height <= MSG_COLLAPSE_THRESHOLD_PX) {
+      bodyEl.classList.remove("is-collapsible", "is-collapsed");
+      if (existingBtn) existingBtn.remove();
+      continue;
+    }
+
+    const key = row.dataset.msgCollapseKey || "";
+    const isLatest = row.dataset.isLatestAgent === "1";
+    const hasManual = key && _msgExpandState.has(key);
+    const isExpanded = hasManual ? Boolean(_msgExpandState.get(key)) : isLatest;
+
+    bodyEl.classList.add("is-collapsible");
+    bodyEl.classList.toggle("is-collapsed", !isExpanded);
+
+    let toggleBtn = existingBtn;
+    if (!toggleBtn) {
+      toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = "msg-collapse-toggle";
+      bodyEl.insertAdjacentElement("afterend", toggleBtn);
+    }
+    toggleBtn.setAttribute("aria-expanded", String(isExpanded));
+    toggleBtn.textContent = isExpanded ? "간략히 접기" : "전체 펼치기";
+  }
+}
+
+function remeasureVisibleFeedsCollapse() {
+  const candidates = [$("#chat-inner"), ...$$("#multi-stage .split-chat-inner")];
+  for (const inner of candidates) {
+    if (!inner) continue;
+    if (inner.isConnected && inner.clientWidth > 0) {
+      applySmartMessageCollapse(inner, { remeasure: true });
+    } else {
+      inner.dataset.collapseMeasured = "0";
+    }
+  }
 }
 
 function bindChatInteractiveHandlers(inner, channelKey, targetTextarea) {
@@ -2517,7 +2850,13 @@ function renderChannelFeedInto(inner, feed, channelKey, targetTextarea, { forceS
   if (!inner || !feed) return;
   const nextHtml = buildChannelMessagesHtml(channelKey, { maxMessages });
   if (inner._lastRenderHtml === nextHtml) {
-    if (forceScroll) feed.scrollTop = feed.scrollHeight;
+    const wasNearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 90;
+    if (feed.clientWidth > 0 && inner.dataset.collapseMeasured !== "1") {
+      applySmartMessageCollapse(inner);
+      if (forceScroll || wasNearBottom) feed.scrollTop = feed.scrollHeight;
+    } else if (forceScroll) {
+      feed.scrollTop = feed.scrollHeight;
+    }
     return;
   }
 
@@ -2526,6 +2865,7 @@ function renderChannelFeedInto(inner, feed, channelKey, targetTextarea, { forceS
 
   inner._lastRenderHtml = nextHtml;
   inner.innerHTML = nextHtml;
+  applySmartMessageCollapse(inner);
   bindChatInteractiveHandlers(inner, channelKey, targetTextarea);
 
   for (const pre of inner.querySelectorAll(".live-tail-pre")) {
@@ -2709,7 +3049,9 @@ function renderFileDialogBody() {
     return;
   }
   if (data.kind === "markdown" && !state.fileViewer.rawMode) {
+    mdEl.dataset.codeScopeKey = `file:${data.path || data.rel_path || ""}`;
     mdEl.innerHTML = renderMarkdown(data.content || "");
+    restoreCodeWrapStates(mdEl);
     mdEl.hidden = false;
     return;
   }
@@ -2722,6 +3064,8 @@ async function openFileViewer(relPath) {
   const isMd = (data.rel_path || "").toLowerCase().endsWith(".md");
   state.fileViewer = {
     rawMode: false,
+    gallery: [],
+    galleryIndex: -1,
     data: {
       name: data.rel_path,
       path: data.rel_path,
@@ -2733,15 +3077,24 @@ async function openFileViewer(relPath) {
   };
   $("#file-dialog-title").textContent = data.rel_path;
   renderFileDialogBody();
-  $("#file-dialog").showModal();
+  safeShowModal($("#file-dialog"));
 }
+
+const IMAGE_FILE_PATH_RE = /\.(?:png|jpe?g|webp|gif|bmp|avif|heic|heif|svg)(?:$|[?#])/i;
 
 function collectChatGallery(triggerEl) {
   const container = triggerEl?.closest?.("#chat-inner, .split-chat-inner, #file-dialog-md");
   if (!container) return { gallery: [], galleryIndex: -1 };
   const nodes = [
-    ...container.querySelectorAll("[data-remote-img-url], .inline-img-btn[data-file-path], .msg-att-thumb[data-file-path]"),
-  ];
+    ...container.querySelectorAll(
+      "[data-remote-img-url], .inline-img-btn[data-file-path], .msg-att-thumb[data-file-path], .file-link-chip[data-file-path]"
+    ),
+  ].filter((node) => {
+    if (node.classList.contains("file-link-chip")) {
+      return IMAGE_FILE_PATH_RE.test(node.dataset.filePath || "");
+    }
+    return true;
+  });
   const gallery = nodes.map((node) => {
     if (node.dataset.remoteImgUrl) {
       const url = String(node.dataset.remoteImgUrl).replace(/&amp;/g, "&");
@@ -2754,9 +3107,14 @@ function collectChatGallery(triggerEl) {
     }
     const clean = node.dataset.filePath || "";
     const url = `/api/files/raw?path=${encodeURIComponent(clean)}`;
+    const fileName = clean.split("/").pop() || "이미지";
+    const titleAttr = node.getAttribute("title") || "";
+    const displayName = node.classList.contains("file-link-chip")
+      ? fileName
+      : (titleAttr && titleAttr !== clean ? titleAttr : fileName);
     return {
       url,
-      name: node.getAttribute("title") || clean.split("/").pop() || "이미지",
+      name: displayName,
       path: clean,
       download_url: `${url}&download=1`,
     };
@@ -2788,6 +3146,7 @@ function stepFileViewerGallery(delta) {
     path: item.path,
     raw_url: item.url,
     download_url: item.download_url,
+    size: item.size || 0,
   };
   $("#file-dialog-title").textContent = item.name || "이미지";
   renderFileDialogBody();
@@ -2813,10 +3172,10 @@ function openRemoteImageViewer(url, title = "피클 이미지", triggerEl = null
   $("#file-dialog-title").textContent = title || "피클 이미지";
   renderFileDialogBody();
   preloadGalleryNeighbors(gallery, galleryIndex);
-  $("#file-dialog").showModal();
+  safeShowModal($("#file-dialog"));
 }
 
-async function openLocalFileViewer(absPath, triggerEl = null) {
+async function openLocalFileViewer(absPath, triggerEl = null, presetGallery = null) {
   try {
     const data = await api(`/api/files/view?path=${encodeURIComponent(absPath)}`);
     if (data.raw_url && (data.kind === "binary" || DIRECT_DOWNLOAD_EXT_RE.test(data.name || absPath))) {
@@ -2824,14 +3183,24 @@ async function openLocalFileViewer(absPath, triggerEl = null) {
       triggerFileDownload(dlUrl, data.name || "");
       return;
     }
-    const { gallery, galleryIndex } = (data.kind === "image" && triggerEl)
-      ? collectChatGallery(triggerEl)
-      : { gallery: [], galleryIndex: -1 };
+    let gallery = [];
+    let galleryIndex = -1;
+    if (data.kind === "image") {
+      if (Array.isArray(presetGallery?.gallery) && presetGallery.gallery.length > 0) {
+        gallery = presetGallery.gallery;
+        const rawIdx = Number(presetGallery.galleryIndex ?? -1);
+        galleryIndex = rawIdx >= 0 && rawIdx < gallery.length
+          ? rawIdx
+          : gallery.findIndex((g) => g.path === absPath || g.url === data.raw_url);
+      } else if (triggerEl) {
+        ({ gallery, galleryIndex } = collectChatGallery(triggerEl));
+      }
+    }
     state.fileViewer = { rawMode: false, gallery, galleryIndex, data };
     $("#file-dialog-title").textContent = data.name || "파일 보기";
     renderFileDialogBody();
     preloadGalleryNeighbors(gallery, galleryIndex);
-    $("#file-dialog").showModal();
+    safeShowModal($("#file-dialog"));
   } catch (err) {
     alert(`파일 열기 실패: ${err.message}`);
   }
@@ -2912,6 +3281,183 @@ function updateUploadProgressUI() {
   }
 }
 
+const ATT_THUMB_FALLBACK_SVG = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 15l-4.5-4.5L7 20"/></svg>`;
+
+function revokeAttachmentPreview(att) {
+  if (att?.previewUrl && String(att.previewUrl).startsWith("blob:")) {
+    URL.revokeObjectURL(att.previewUrl);
+  }
+  if (att && "previewUrl" in att) {
+    att.previewUrl = "";
+  }
+}
+
+function buildAttachmentPillHtml(item, { isUploading = false, idx = -1, attrPrefix = "" } = {}) {
+  const isImage = isUploading ? Boolean(item.isImage) : item.kind === "image";
+  const labelTitle = isUploading ? (item.name || "") : (item.path || item.name || "");
+  const removeAttr = isUploading
+    ? `data-${attrPrefix}upload-cancel="${escapeHtml(item.id)}" aria-label="업로드 취소"`
+    : `data-${attrPrefix}att-idx="${idx}" aria-label="첨부 제거"`;
+  const uploadAttr = isUploading ? ` data-${attrPrefix}upload-id="${escapeHtml(item.id)}"` : "";
+
+  if (isImage) {
+    const fallbackPathUrl = !isUploading && item.path ? `/api/files/raw?path=${encodeURIComponent(item.path)}` : "";
+    const primarySrc = item.previewUrl || item.raw_url || fallbackPathUrl;
+    const fallbackSrc = item.previewUrl && item.raw_url && item.previewUrl !== item.raw_url ? item.raw_url : "";
+    const loadingAttr = primarySrc && !String(primarySrc).startsWith("blob:") && !String(primarySrc).startsWith("data:")
+      ? ' loading="lazy"'
+      : "";
+    const fallbackAttr = fallbackSrc ? ` data-fallback-src="${escapeHtml(fallbackSrc)}"` : "";
+    const attKey = isUploading ? `up:${item.id}` : `ready:${idx}`;
+    const previewAttrs = primarySrc
+      ? ` data-att-key="${escapeHtml(attKey)}" role="button" tabindex="0"`
+      : "";
+    const imgHtml = primarySrc
+      ? `<img src="${escapeHtml(primarySrc)}" alt="" decoding="async"${loadingAttr}${fallbackAttr}>`
+      : "";
+    return `
+      <span class="att-pill is-image${isUploading ? " is-uploading" : ""}"${uploadAttr}${previewAttrs} title="${escapeHtml(labelTitle)}">
+        <span class="att-thumb-fallback" aria-hidden="true">${ATT_THUMB_FALLBACK_SVG}</span>
+        ${imgHtml}
+        ${isUploading ? `<span class="att-pill-pct">${item.percent}%</span>` : ""}
+        <button type="button" class="att-pill-remove" ${removeAttr}>×</button>
+      </span>
+    `;
+  }
+
+  return `
+    <span class="att-pill${isUploading ? " is-uploading" : ""}"${uploadAttr}>
+      ${isUploading ? "⏳" : "📎"}
+      <span class="att-pill-name" title="${escapeHtml(labelTitle)}">${escapeHtml(item.name || "")}</span>
+      ${isUploading ? `<span class="att-pill-pct">${item.percent}%</span>` : ""}
+      <button type="button" class="att-pill-remove" ${removeAttr}>×</button>
+    </span>
+  `;
+}
+
+function bindAttachmentImageFallbacks(strip) {
+  if (!strip) return;
+  for (const img of strip.querySelectorAll(".att-pill.is-image img")) {
+    const pill = img.closest(".att-pill.is-image");
+    const markLoaded = () => {
+      if (pill) pill.classList.add("is-img-loaded");
+    };
+    const handleErr = () => {
+      if (img.dataset.fallbackSrc && !img.dataset.fallbackTried) {
+        img.dataset.fallbackTried = "1";
+        img.src = img.dataset.fallbackSrc;
+        return;
+      }
+      img.hidden = true;
+      if (pill) {
+        pill.classList.remove("is-img-loaded");
+        pill.classList.add("is-img-error");
+      }
+    };
+    img.addEventListener("load", markLoaded);
+    img.addEventListener("error", handleErr);
+    if (img.complete) {
+      if (img.naturalWidth > 0) {
+        markLoaded();
+      } else if (img.getAttribute("src")) {
+        handleErr();
+      }
+    }
+  }
+}
+
+function buildAttachmentPreviewGallery(readyItems = [], uploadingItems = []) {
+  const gallery = [];
+  readyItems.forEach((item, idx) => {
+    if (!item || item.kind !== "image") return;
+    const fallbackUrl = item.path ? `/api/files/raw?path=${encodeURIComponent(item.path)}` : "";
+    const url = item.previewUrl || item.raw_url || fallbackUrl;
+    if (!url) return;
+    const rawUrl = item.raw_url || fallbackUrl;
+    const dlUrl = item.download_url || (rawUrl ? `${rawUrl}${rawUrl.includes("?") ? "&" : "?"}download=1` : url);
+    gallery.push({
+      _attKey: `ready:${idx}`,
+      url,
+      name: item.name || item.path?.split("/").pop() || "첨부 이미지",
+      path: item.path || item.name || "",
+      download_url: dlUrl,
+      size: Number(item.size || 0),
+    });
+  });
+  uploadingItems.forEach((item) => {
+    if (!item || item.aborted || !item.isImage || !item.previewUrl) return;
+    gallery.push({
+      _attKey: `up:${item.id}`,
+      url: item.previewUrl,
+      name: item.name || "업로드 중 이미지",
+      path: item.name ? `${item.name} (업로드 중 ${item.percent || 0}%)` : "업로드 중",
+      download_url: item.previewUrl,
+      size: Number(item.size || 0),
+    });
+  });
+  return gallery;
+}
+
+function openAttachmentGalleryPreview(attKey, readyItems, uploadingItems) {
+  const gallery = buildAttachmentPreviewGallery(readyItems, uploadingItems);
+  if (!gallery.length) return;
+  let galleryIndex = gallery.findIndex((g) => g._attKey === attKey);
+  if (galleryIndex < 0) galleryIndex = 0;
+  const item = gallery[galleryIndex];
+  state.fileViewer = {
+    rawMode: false,
+    gallery,
+    galleryIndex,
+    data: {
+      kind: "image",
+      name: item.name,
+      path: item.path,
+      raw_url: item.url,
+      download_url: item.download_url,
+      size: item.size || 0,
+    },
+  };
+  $("#file-dialog-title").textContent = item.name || "이미지";
+  renderFileDialogBody();
+  preloadGalleryNeighbors(gallery, galleryIndex);
+  safeShowModal($("#file-dialog"));
+}
+
+function bindAttachmentStripInteractions(
+  strip,
+  { attrPrefix = "", readyItems = [], uploadingItems = [], onRemoveReady, onCancelUpload } = {}
+) {
+  if (!strip) return;
+  bindAttachmentImageFallbacks(strip);
+  for (const pill of strip.querySelectorAll(".att-pill.is-image[data-att-key]")) {
+    const openPreview = (e) => {
+      if (e.target.closest(".att-pill-remove")) return;
+      e.stopPropagation();
+      openAttachmentGalleryPreview(pill.dataset.attKey, readyItems, uploadingItems);
+    };
+    pill.addEventListener("click", openPreview);
+    pill.addEventListener("keydown", (e) => {
+      if (e.target.closest(".att-pill-remove")) return;
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        openPreview(e);
+      }
+    });
+  }
+  for (const btn of strip.querySelectorAll(`.att-pill-remove[data-${attrPrefix}att-idx]`)) {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      onRemoveReady?.(Number(btn.getAttribute(`data-${attrPrefix}att-idx`)));
+    });
+  }
+  for (const btn of strip.querySelectorAll(`.att-pill-remove[data-${attrPrefix}upload-cancel]`)) {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      onCancelUpload?.(btn.getAttribute(`data-${attrPrefix}upload-cancel`));
+    });
+  }
+}
+
 function renderPendingAttachments() {
   const strip = $("#attachment-strip");
   const activeUploads = state.uploadingAttachments.filter((u) => !u.aborted);
@@ -2922,6 +3468,7 @@ function renderPendingAttachments() {
     return;
   }
   strip.hidden = false;
+  const prevItemsScroll = strip.querySelector(".attachment-items")?.scrollTop || 0;
   const prog = computeUploadProgress();
   const progressBannerHtml = activeUploads.length
     ? `
@@ -2941,45 +3488,33 @@ function renderPendingAttachments() {
     : "";
 
   const readyPillsHtml = state.pendingAttachments
-    .map(
-      (a, idx) => `
-      <span class="att-pill">
-        ${a.kind === "image" && a.raw_url ? `<img src="${escapeHtml(a.raw_url)}" alt="">` : "📎"}
-        <span class="att-pill-name" title="${escapeHtml(a.path)}">${escapeHtml(a.name)}</span>
-        <button type="button" class="att-pill-remove" data-att-idx="${idx}" aria-label="첨부 제거">×</button>
-      </span>
-    `
-    )
+    .map((a, idx) => buildAttachmentPillHtml(a, { isUploading: false, idx }))
     .join("");
 
   const uploadingPillsHtml = activeUploads
-    .map(
-      (u) => `
-      <span class="att-pill is-uploading" data-upload-id="${escapeHtml(u.id)}">
-        ${u.isImage && u.previewUrl ? `<img src="${escapeHtml(u.previewUrl)}" alt="">` : "⏳"}
-        <span class="att-pill-name" title="${escapeHtml(u.name)}">${escapeHtml(u.name)}</span>
-        <span class="att-pill-pct">${u.percent}%</span>
-        <button type="button" class="att-pill-remove" data-upload-cancel="${escapeHtml(u.id)}" aria-label="업로드 취소">×</button>
-      </span>
-    `
-    )
+    .map((u) => buildAttachmentPillHtml(u, { isUploading: true }))
     .join("");
 
-  strip.innerHTML = progressBannerHtml + readyPillsHtml + uploadingPillsHtml;
+  const itemsHtml = readyPillsHtml + uploadingPillsHtml;
+  strip.innerHTML = `${progressBannerHtml}${itemsHtml ? `<div class="attachment-items scroller">${itemsHtml}</div>` : ""}`;
+  const itemsEl = strip.querySelector(".attachment-items");
+  if (itemsEl && prevItemsScroll) {
+    itemsEl.scrollTop = prevItemsScroll;
+  }
 
   const cancelQueueBtn = $("#btn-cancel-queued-send");
   if (cancelQueueBtn) {
     cancelQueueBtn.addEventListener("click", () => cancelQueuedSubmit());
   }
-  for (const btn of strip.querySelectorAll(".att-pill-remove[data-att-idx]")) {
-    btn.addEventListener("click", () => {
-      state.pendingAttachments.splice(Number(btn.dataset.attIdx), 1);
+  bindAttachmentStripInteractions(strip, {
+    readyItems: state.pendingAttachments,
+    uploadingItems: activeUploads,
+    onRemoveReady: (idx) => {
+      const [removed] = state.pendingAttachments.splice(idx, 1);
+      revokeAttachmentPreview(removed);
       renderPendingAttachments();
-    });
-  }
-  for (const btn of strip.querySelectorAll(".att-pill-remove[data-upload-cancel]")) {
-    btn.addEventListener("click", () => {
-      const targetId = btn.dataset.uploadCancel;
+    },
+    onCancelUpload: (targetId) => {
       const item = state.uploadingAttachments.find((u) => u.id === targetId);
       if (!item || item.aborted) return;
       item.aborted = true;
@@ -2987,19 +3522,21 @@ function renderPendingAttachments() {
         item.xhr.abort();
       }
       renderPendingAttachments();
-    });
-  }
+    },
+  });
   syncSendButtonState();
 }
 
 function addPendingAttachment(fileInfo) {
-  if (!fileInfo?.path) return;
+  if (!fileInfo?.path) return false;
   if (!state.pendingAttachments.some((a) => a.path === fileInfo.path)) {
     const ordered = { ...fileInfo, _uploadOrder: fileInfo._uploadOrder ?? ++uploadSeq };
     state.pendingAttachments.push(ordered);
     state.pendingAttachments.sort((a, b) => (a._uploadOrder ?? 0) - (b._uploadOrder ?? 0));
     renderPendingAttachments();
+    return true;
   }
+  return false;
 }
 
 function uploadSingleFileWithProgress(item, file, onProgress = updateUploadProgressUI) {
@@ -3089,15 +3626,19 @@ async function uploadFiles(fileList) {
           continue;
         }
         uploadBatchDone += 1;
-        addPendingAttachment({ ...fileInfo, _uploadOrder: entry.order });
+        const added = addPendingAttachment({
+          ...fileInfo,
+          previewUrl: entry.previewUrl || "",
+          _uploadOrder: entry.order,
+        });
+        if (added) {
+          entry.previewUrl = "";
+        }
       } catch (err) {
         uploadBatchHadError = true;
         errors.push(`${entry.name}: ${err.message}`);
       } finally {
-        if (entry.previewUrl) {
-          URL.revokeObjectURL(entry.previewUrl);
-          entry.previewUrl = "";
-        }
+        revokeAttachmentPreview(entry);
         const rmIdx = state.uploadingAttachments.indexOf(entry);
         if (rmIdx >= 0) {
           state.uploadingAttachments.splice(rmIdx, 1);
@@ -3157,8 +3698,12 @@ async function loadFileRoots() {
   }
 }
 
+let _fileDirSeq = 0;
+
 async function loadDirectory(dirPath) {
+  const seq = ++_fileDirSeq;
   const res = await api(`/api/files/list?path=${encodeURIComponent(dirPath)}`);
+  if (seq !== _fileDirSeq) return;
   state.currentFileDir = res.path;
   $("#file-cur-path").textContent = res.path;
   $("#file-cur-path").title = res.path;
@@ -3195,11 +3740,32 @@ async function loadDirectory(dirPath) {
     .join("");
 
   const itemMap = new Map(res.items.map((it) => [it.path, it]));
+  const dirImageGallery = res.items
+    .filter((it) => !it.is_dir && it.kind === "image" && it.path)
+    .map((it) => {
+      const rawUrl = it.raw_url || `/api/files/raw?path=${encodeURIComponent(it.path)}`;
+      const sep = rawUrl.includes("?") ? "&" : "?";
+      return {
+        url: rawUrl,
+        name: it.name || it.path.split("/").pop() || "이미지",
+        path: it.path,
+        download_url: it.download_url || `${rawUrl}${sep}download=1`,
+        size: Number(it.size || 0),
+      };
+    });
   for (const btn of list.querySelectorAll(".file-row-open")) {
     btn.addEventListener("click", () => {
       const p = btn.dataset.entryPath;
-      if (btn.dataset.isDir === "1") loadDirectory(p);
-      else openLocalFileViewer(p);
+      if (btn.dataset.isDir === "1") {
+        loadDirectory(p);
+      } else {
+        const idx = dirImageGallery.findIndex((g) => g.path === p);
+        if (idx >= 0) {
+          openLocalFileViewer(p, btn, { gallery: dirImageGallery, galleryIndex: idx });
+        } else {
+          openLocalFileViewer(p, btn);
+        }
+      }
     });
   }
   for (const btn of list.querySelectorAll(".file-attach-btn")) {
@@ -3643,12 +4209,6 @@ function connectWS({ force = false } = {}) {
       }
       renderSidebar();
       syncStageHeader();
-    } else if (type === "agents_updated") {
-      if (Array.isArray(data?.agents)) {
-        state.agents = data.agents;
-        renderSidebar();
-        syncStageHeader();
-      }
     } else if (type === "herdr_updated") {
       state.herdrPanes = data.panes || [];
       for (const p of state.herdrPanes) {
@@ -3716,11 +4276,13 @@ function connectWS({ force = false } = {}) {
       state.wakeLogs.unshift(data);
       renderWakeLogs();
     } else if (type === "agents_updated") {
-      state.agents = data.agents;
-      renderSidebar();
-      syncStageHeader();
-      if (isOverviewWallActive()) renderOverviewWall();
-      if (isMultiSplitActive()) renderMultiStage();
+      if (Array.isArray(data?.agents)) {
+        state.agents = data.agents;
+        renderSidebar();
+        syncStageHeader();
+        if (isOverviewWallActive()) renderOverviewWall();
+        if (isMultiSplitActive()) renderMultiStage();
+      }
     } else if (type === "auth_required") {
       state.agentStatus[data.agent_id] = { status: "auth_required" };
       renderSidebar();
@@ -3856,8 +4418,9 @@ $("#file-dialog-media")?.addEventListener("touchend", (e) => {
   }
 }, { passive: true });
 document.addEventListener("keydown", (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
   const fd = $("#file-dialog");
-  if (fd?.open && state.fileViewer?.gallery?.length > 1) {
+  if (fd?.open && state.fileViewer?.data?.kind === "image" && state.fileViewer?.gallery?.length > 1) {
     if (e.key === "ArrowLeft") {
       e.preventDefault();
       stepFileViewerGallery(-1);
@@ -4115,6 +4678,202 @@ textarea.addEventListener("input", (e) => {
 });
 
 $("#btn-attach-file").addEventListener("click", () => $("#file-upload-input").click());
+
+// ── 음성 입력: 녹음 → /api/voice/transcribe → 입력창에 텍스트만 채움 (단일/분할 공용 + 중복 녹음 가드) ──
+const voiceController = (() => {
+  const micSupported = () => !!navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== "undefined";
+  const MAX_RECORD_MS = 120000;
+  let recorder = null;
+  let stream = null;
+  let chunks = [];
+  let autoStopTimer = null;
+  let busy = false;
+  let starting = false;
+  let activeSession = null;
+
+  function pickMime() {
+    return ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"].find((m) =>
+      MediaRecorder.isTypeSupported(m),
+    );
+  }
+
+  function setButtonState(session, recording, disabled = null) {
+    const btn = session?.getBtn?.();
+    if (!btn) return;
+    btn.classList.toggle("is-recording", recording);
+    btn.setAttribute("aria-pressed", String(recording));
+    if (disabled !== null) btn.disabled = disabled;
+  }
+
+  function releaseStream() {
+    stream?.getTracks().forEach((t) => t.stop());
+    stream = null;
+  }
+
+  function blobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(String(fr.result).split(",")[1] || "");
+      fr.onerror = () => reject(fr.error);
+      fr.readAsDataURL(blob);
+    });
+  }
+
+  function insertIntoTarget(session, text) {
+    const ta = session?.getTextarea?.();
+    if (!ta) return false;
+    const cur = ta.value;
+    const start = ta.selectionStart ?? cur.length;
+    const end = ta.selectionEnd ?? cur.length;
+    const before = cur.slice(0, start);
+    const sep = before && !/\s$/.test(before) ? " " : "";
+    ta.value = before + sep + text + cur.slice(end);
+    const pos = (before + sep + text).length;
+    ta.setSelectionRange(pos, pos);
+    ta.dispatchEvent(new Event("input", { bubbles: true }));
+    ta.focus();
+    return true;
+  }
+
+  async function finish(session, mime) {
+    busy = true;
+    setButtonState(session, false, true);
+    session.showToast("받아쓰는 중…", "info", 0);
+    try {
+      const blob = new Blob(chunks, { type: mime });
+      chunks = [];
+      if (blob.size < 1000) {
+        session.showToast("녹음이 너무 짧아", "error");
+        return;
+      }
+      const audio_base64 = await blobToBase64(blob);
+      const res = await api("/api/voice/transcribe", {
+        method: "POST",
+        body: JSON.stringify({ mime_type: mime.split(";")[0], audio_base64 }),
+      });
+      const text = String(res.text || "").trim();
+      if (!text) {
+        session.showToast("음성을 알아듣지 못했어", "error");
+        return;
+      }
+      if (insertIntoTarget(session, text)) {
+        session.showToast("입력창에 채웠어. 확인 후 전송을 눌러", "info");
+      }
+    } catch (err) {
+      session.showToast(`음성 전사 실패: ${err.message}`, "error", 5000);
+    } finally {
+      busy = false;
+      starting = false;
+      setButtonState(session, false, false);
+      if (activeSession === session) activeSession = null;
+    }
+  }
+
+  async function startRecording(session) {
+    activeSession = session;
+    starting = true;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch {
+      starting = false;
+      if (activeSession === session) activeSession = null;
+      session.showToast("마이크 권한이 필요해 (HTTPS 접속 여부도 확인)", "error", 5000);
+      return;
+    }
+
+    const mime = pickMime() || "";
+    try {
+      recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+    } catch (err) {
+      releaseStream();
+      recorder = null;
+      starting = false;
+      if (activeSession === session) activeSession = null;
+      session.showToast(`녹음을 시작할 수 없어: ${err.message}`, "error", 5000);
+      return;
+    }
+
+    chunks = [];
+    recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+    recorder.onstop = () => {
+      clearTimeout(autoStopTimer);
+      autoStopTimer = null;
+      const recordedMime = recorder?.mimeType || mime || "audio/webm";
+      recorder = null;
+      releaseStream();
+      setButtonState(session, false);
+      finish(session, recordedMime);
+    };
+
+    try {
+      recorder.start();
+    } catch (err) {
+      releaseStream();
+      recorder = null;
+      starting = false;
+      if (activeSession === session) activeSession = null;
+      session.showToast(`녹음 시작 실패: ${err.message}`, "error", 5000);
+      return;
+    }
+
+    starting = false;
+    setButtonState(session, true);
+    session.showToast("녹음 중… 다시 누르면 받아쓰기", "info", 0);
+    autoStopTimer = setTimeout(() => recorder?.state === "recording" && recorder.stop(), MAX_RECORD_MS);
+  }
+
+  function trigger(target) {
+    if (!target) return;
+    if (busy || starting) {
+      if (activeSession && activeSession.key !== target.key) {
+        target.showToast("다른 창에서 음성을 처리 중이야. 잠시만 기다려 줘", "info", 2600);
+      }
+      return;
+    }
+    if (recorder?.state === "recording") {
+      if (activeSession && activeSession.key === target.key) {
+        recorder.stop();
+      } else {
+        target.showToast("다른 창에서 이미 녹음 중이야. 먼저 녹음을 마쳐 줘", "info", 3000);
+      }
+      return;
+    }
+    if (!micSupported()) {
+      target.showToast("이 주소(http)에서는 마이크를 사용할 수 없습니다. HTTPS 또는 localhost로 접속해 주세요.", "error", 7000);
+      return;
+    }
+    startRecording(target);
+  }
+
+  function onSlotsSwapped(fromIdx, toIdx) {
+    if (!activeSession || !Number.isInteger(activeSession.slotIdx)) return;
+    if (activeSession.slotIdx === fromIdx) {
+      activeSession.slotIdx = toIdx;
+      activeSession.key = `split:${toIdx}`;
+    } else if (activeSession.slotIdx === toIdx) {
+      activeSession.slotIdx = fromIdx;
+      activeSession.key = `split:${fromIdx}`;
+    }
+  }
+
+  return { trigger, onSlotsSwapped };
+})();
+
+(function initSingleVoiceInput() {
+  const btn = $("#btn-voice");
+  if (!btn) return;
+  btn.hidden = false;
+  btn.addEventListener("click", () => {
+    voiceController.trigger({
+      key: "single",
+      slotIdx: null,
+      getBtn: () => $("#btn-voice"),
+      getTextarea: () => $("#prompt-input"),
+      showToast: (text, kind, durationMs) => showComposerToast(text, kind, durationMs),
+    });
+  });
+})();
+
 $("#file-upload-input").addEventListener("change", async (e) => {
   const input = e.target;
   try {
@@ -4250,6 +5009,7 @@ composerForm.addEventListener("submit", async (e) => {
         }),
       });
     }
+    prevAttachments.forEach(revokeAttachmentPreview);
   } catch (err) {
     lastSubmitSig = { key: "", at: 0 };
     if (!textarea.value && prevText) {
@@ -4260,6 +5020,8 @@ composerForm.addEventListener("submit", async (e) => {
     if (!state.pendingAttachments.length && prevAttachments.length) {
       state.pendingAttachments = prevAttachments;
       renderPendingAttachments();
+    } else {
+      prevAttachments.forEach(revokeAttachmentPreview);
     }
     alert(`전송 실패: ${err.message}`);
   } finally {
@@ -4577,8 +5339,11 @@ function openEffortDialog(pane, res) {
 
 $("#btn-effort-cancel")?.addEventListener("click", () => $("#effort-dialog")?.close());
 
-async function runHerdrSlash(command, targetPaneId = null) {
-  $("#slash-cmd-popover").hidePopover?.();
+async function runHerdrSlash(command, targetPaneId = null, { slotIdx = null } = {}) {
+  $("#slash-cmd-popover")?.hidePopover?.();
+  if (Number.isInteger(slotIdx)) {
+    getSplitPaneEl(slotIdx)?.querySelector(".split-slash-popover")?.hidePopover?.();
+  }
   const paneId = targetPaneId || (() => {
     const cur = parseChannel(state.activeChannel);
     return cur.kind === "herdr" ? cur.id : null;
@@ -4606,13 +5371,16 @@ async function runHerdrSlash(command, targetPaneId = null) {
   const compactBtn = $("#btn-cmd-compact");
   const newCmdBtn = $("#btn-cmd-new");
   const sendBtn = $("#btn-send");
-  slashMenuBtn.disabled = true;
-  usageBtn.disabled = true;
-  modelBtn.disabled = true;
-  if (effortsBtn) effortsBtn.disabled = true;
-  if (compactBtn) compactBtn.disabled = true;
-  if (newCmdBtn) newCmdBtn.disabled = true;
-  sendBtn.disabled = true;
+  const singleBtns = [slashMenuBtn, usageBtn, modelBtn, effortsBtn, compactBtn, newCmdBtn, sendBtn].filter(Boolean);
+  const splitPaneEl = Number.isInteger(slotIdx) ? getSplitPaneEl(slotIdx) : null;
+  const splitBtns = splitPaneEl
+    ? [
+        splitPaneEl.querySelector(".split-slash-trigger"),
+        splitPaneEl.querySelector(".split-send-btn"),
+        ...splitPaneEl.querySelectorAll(".split-slash-btn"),
+      ].filter(Boolean)
+    : [];
+  for (const b of [...singleBtns, ...splitBtns]) b.disabled = true;
   try {
     const res = await api(`/api/herdr/panes/${encodeURIComponent(pane.pane_id)}/slash`, {
       method: "POST",
@@ -4627,7 +5395,7 @@ async function runHerdrSlash(command, targetPaneId = null) {
         pre.dataset.rawText = "";
         setTerminalPreContent(pre, res.screen_text || res.text || "(화면 출력 없음)");
         const dlg = $("#terminal-dialog");
-        dlg.showModal();
+        safeShowModal(dlg);
         dlg.focus({ preventScroll: true });
         scrollTerminalToBottom(pre);
         startTerminalLive(pane.pane_id);
@@ -4640,19 +5408,19 @@ async function runHerdrSlash(command, targetPaneId = null) {
         renderOverviewWall();
         await loadHerdrHistory(pane.pane_id);
       }
-      const feed = $("#chat-feed");
-      if (feed && !feed.hidden) feed.scrollTop = feed.scrollHeight;
+      if (Number.isInteger(slotIdx)) {
+        const sFeed = getSplitPaneEl(slotIdx)?.querySelector(".split-chat-feed");
+        if (sFeed) sFeed.scrollTop = sFeed.scrollHeight;
+      } else {
+        const feed = $("#chat-feed");
+        if (feed && !feed.hidden) feed.scrollTop = feed.scrollHeight;
+      }
     }
   } catch (err) {
     alert(`${normalizedCmd} 실행 실패: ${err.message}`);
   } finally {
-    slashMenuBtn.disabled = false;
-    usageBtn.disabled = false;
-    modelBtn.disabled = false;
-    if (effortsBtn) effortsBtn.disabled = false;
-    if (compactBtn) compactBtn.disabled = false;
-    if (newCmdBtn) newCmdBtn.disabled = false;
-    sendBtn.disabled = false;
+    for (const b of [...singleBtns, ...splitBtns]) b.disabled = false;
+    if (Number.isInteger(slotIdx)) renderSplitAttachments(slotIdx);
   }
 }
 
@@ -5902,45 +6670,32 @@ function renderSplitAttachments(slotIdx) {
     return;
   }
   strip.hidden = false;
+  const prevItemsScroll = strip.querySelector(".attachment-items")?.scrollTop || 0;
 
   const readyPillsHtml = ready
-    .map(
-      (a, idx) => `
-      <span class="att-pill">
-        ${a.kind === "image" && a.raw_url ? `<img src="${escapeHtml(a.raw_url)}" alt="">` : "📎"}
-        <span class="att-pill-name" title="${escapeHtml(a.path)}">${escapeHtml(a.name)}</span>
-        <button type="button" class="att-pill-remove" data-split-att-idx="${idx}" aria-label="첨부 제거">×</button>
-      </span>
-    `
-    )
+    .map((a, idx) => buildAttachmentPillHtml(a, { isUploading: false, idx, attrPrefix: "split-" }))
     .join("");
 
   const uploadingPillsHtml = activeUploads
-    .map(
-      (u) => `
-      <span class="att-pill is-uploading" data-split-upload-id="${escapeHtml(u.id)}">
-        ${u.isImage && u.previewUrl ? `<img src="${escapeHtml(u.previewUrl)}" alt="">` : "⏳"}
-        <span class="att-pill-name" title="${escapeHtml(u.name)}">${escapeHtml(u.name)}</span>
-        <span class="att-pill-pct">${u.percent}%</span>
-        <button type="button" class="att-pill-remove" data-split-upload-cancel="${escapeHtml(u.id)}" aria-label="업로드 취소">×</button>
-      </span>
-    `
-    )
+    .map((u) => buildAttachmentPillHtml(u, { isUploading: true, attrPrefix: "split-" }))
     .join("");
 
-  strip.innerHTML = readyPillsHtml + uploadingPillsHtml;
-
-  for (const btn of strip.querySelectorAll(".att-pill-remove[data-split-att-idx]")) {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      getSplitAttachments(slotIdx).splice(Number(btn.dataset.splitAttIdx), 1);
-      renderSplitAttachments(slotIdx);
-    });
+  const itemsHtml = readyPillsHtml + uploadingPillsHtml;
+  strip.innerHTML = itemsHtml ? `<div class="attachment-items scroller">${itemsHtml}</div>` : "";
+  const itemsEl = strip.querySelector(".attachment-items");
+  if (itemsEl && prevItemsScroll) {
+    itemsEl.scrollTop = prevItemsScroll;
   }
-  for (const btn of strip.querySelectorAll(".att-pill-remove[data-split-upload-cancel]")) {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const targetId = btn.dataset.splitUploadCancel;
+  bindAttachmentStripInteractions(strip, {
+    attrPrefix: "split-",
+    readyItems: ready,
+    uploadingItems: activeUploads,
+    onRemoveReady: (idx) => {
+      const [removed] = getSplitAttachments(slotIdx).splice(idx, 1);
+      revokeAttachmentPreview(removed);
+      renderSplitAttachments(slotIdx);
+    },
+    onCancelUpload: (targetId) => {
       const item = getSplitUploading(slotIdx).find((u) => u.id === targetId);
       if (!item || item.aborted) return;
       item.aborted = true;
@@ -5948,8 +6703,8 @@ function renderSplitAttachments(slotIdx) {
         item.xhr.abort();
       }
       renderSplitAttachments(slotIdx);
-    });
-  }
+    },
+  });
 }
 
 async function uploadSplitFiles(slotIdx, fileList) {
@@ -5991,16 +6746,18 @@ async function uploadSplitFiles(slotIdx, fileList) {
         if (entry.aborted || !fileInfo?.path) continue;
         const ready = getSplitAttachments(slotIdx);
         if (!ready.some((a) => a.path === fileInfo.path)) {
-          ready.push({ ...fileInfo, _uploadOrder: entry.order });
+          ready.push({
+            ...fileInfo,
+            previewUrl: entry.previewUrl || "",
+            _uploadOrder: entry.order,
+          });
           ready.sort((a, b) => (a._uploadOrder ?? 0) - (b._uploadOrder ?? 0));
+          entry.previewUrl = "";
         }
       } catch (err) {
         errors.push(`${entry.name}: ${err.message}`);
       } finally {
-        if (entry.previewUrl) {
-          URL.revokeObjectURL(entry.previewUrl);
-          entry.previewUrl = "";
-        }
+        revokeAttachmentPreview(entry);
         const rmIdx = uploading.indexOf(entry);
         if (rmIdx >= 0) {
           uploading.splice(rmIdx, 1);
@@ -6020,6 +6777,27 @@ async function uploadSplitFiles(slotIdx, fileList) {
   if (errors.length) {
     throw new Error(errors.join("\n"));
   }
+}
+
+let _openSketchModalImpl = null;
+function openSketchModalForSlot(slotIdx = null) {
+  _openSketchModalImpl?.(slotIdx);
+}
+
+function makeSplitVoiceTarget(slotIdx) {
+  return {
+    key: `split:${slotIdx}`,
+    slotIdx,
+    getBtn() {
+      return getSplitPaneEl(this.slotIdx)?.querySelector(".split-voice-btn");
+    },
+    getTextarea() {
+      return getSplitPaneEl(this.slotIdx)?.querySelector(".split-prompt-input");
+    },
+    showToast(text, kind, durationMs) {
+      showSplitComposerToast(this.slotIdx, text, kind, durationMs);
+    },
+  };
 }
 
 function mountMultiStage() {
@@ -6054,30 +6832,84 @@ function mountMultiStage() {
       <section class="steps-bar split-steps-bar" hidden></section>
       <div class="split-chat-feed scroller"><div class="split-chat-inner"></div></div>
       <section class="question-card split-question-card" hidden></section>
-      <form class="split-composer">
-        <div class="split-attachment-strip attachment-strip" hidden></div>
-        <div class="split-composer-main">
-          <div class="split-slash-group" hidden>
-            <button type="button" class="split-slash-btn" data-slash="/usage" title="사용량">/usage</button>
-            <button type="button" class="split-slash-btn" data-slash="/model" title="모델 변경">/model</button>
-            <button type="button" class="split-slash-btn" data-slash="/efforts" title="추론 강도" hidden>/efforts</button>
-            <button type="button" class="split-slash-btn" data-slash="/compact" title="대화 압축">/compact</button>
-            <button type="button" class="split-slash-btn" data-slash="/new" title="새 대화">/new</button>
+      <footer class="split-composer-wrap">
+        <div class="composer-toast split-composer-toast" role="status" aria-live="polite" hidden></div>
+        <form class="split-composer split-composer-card">
+          <div class="split-attachment-strip attachment-strip" hidden></div>
+          <div class="split-composer-main">
+            <textarea class="split-prompt-input" rows="1" enterkeyhint="enter" placeholder="지시 입력…" aria-label="${idx + 1}번 창 지시 입력"></textarea>
+            <button type="button" class="icon-btn sketch-trigger-btn split-sketch-btn" aria-label="스케치 및 사진 위 덧그리기" title="스케치 / 사진 위 덧그리기">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 20h9"/>
+                <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>
+              </svg>
+            </button>
           </div>
-          <textarea class="split-prompt-input" rows="1" enterkeyhint="enter" placeholder="지시 입력 (Ctrl/Cmd+Enter 또는 Enter×2)…"></textarea>
-          <input type="file" class="split-file-input" multiple hidden>
-          <button type="button" class="split-attach-btn" aria-label="파일 첨부" title="이미지·MD·파일 첨부 (붙여넣기·드래그 지원)">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
-            </svg>
-          </button>
-          <button type="submit" class="split-send-btn" aria-label="전송" title="전송">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M9 10l-5 5 5 5"/><path d="M20 4v7a4 4 0 0 1-4 4H4"/>
-            </svg>
-          </button>
-        </div>
-      </form>
+          <div class="split-composer-footer">
+            <div class="split-model-foot" hidden>
+              <span class="composer-model-name split-model-name"></span>
+              <span class="composer-model-sep split-model-sep" aria-hidden="true">·</span>
+              <button type="button" class="effort-inline-trigger split-effort-trigger" popovertarget="split-effort-popover-${idx}" aria-label="추론 강도(Effort) 변경" aria-expanded="false" title="추론 강도(Effort) 변경">
+                <span class="effort-trigger-label split-effort-label">high</span>
+                <svg class="effort-trigger-caret" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M18 15l-6-6-6 6"/>
+                </svg>
+              </button>
+              <div id="split-effort-popover-${idx}" popover="auto" class="popover-menu effort-popover split-effort-popover" role="menu" aria-label="추론 강도(Effort) 선택">
+                <div class="effort-popover-head split-effort-popover-head"></div>
+                <div class="effort-popover-list split-effort-popover-list"></div>
+              </div>
+            </div>
+            <div class="split-composer-actions">
+              <button type="button" class="icon-btn voice-btn split-voice-btn" aria-label="음성 입력" aria-pressed="false" title="음성 입력 (누르면 녹음, 다시 누르면 입력창에 받아쓰기)">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="2" width="6" height="12" rx="3"/>
+                  <path d="M5 11a7 7 0 0 0 14 0"/>
+                  <path d="M12 18v4"/>
+                </svg>
+              </button>
+              <input type="file" class="split-file-input" multiple hidden>
+              <button type="button" class="icon-btn split-attach-btn" aria-label="파일 첨부" title="이미지·MD·파일 첨부 (붙여넣기·드래그 지원)">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
+                </svg>
+              </button>
+              <button type="button" class="icon-btn slash-menu-trigger split-slash-trigger" popovertarget="split-slash-popover-${idx}" aria-label="터미널 명령" title="터미널 명령 (/usage, /model, /compact, /new)" aria-expanded="false" hidden>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M18 15l-6-6-6 6"/>
+                </svg>
+              </button>
+              <div id="split-slash-popover-${idx}" popover="auto" class="popover-menu slash-cmd-popover split-slash-popover">
+                <button type="button" class="slash-popover-item split-slash-btn" data-slash="/usage">
+                  <span class="slash-cmd-name">/usage</span>
+                  <span class="slash-cmd-desc">사용량·쿼터</span>
+                </button>
+                <button type="button" class="slash-popover-item split-slash-btn" data-slash="/model">
+                  <span class="slash-cmd-name">/model</span>
+                  <span class="slash-cmd-desc">모델 변경</span>
+                </button>
+                <button type="button" class="slash-popover-item split-slash-btn" data-slash="/efforts" hidden>
+                  <span class="slash-cmd-name">/efforts</span>
+                  <span class="slash-cmd-desc">추론 강도</span>
+                </button>
+                <button type="button" class="slash-popover-item split-slash-btn" data-slash="/compact">
+                  <span class="slash-cmd-name">/compact</span>
+                  <span class="slash-cmd-desc">대화 압축</span>
+                </button>
+                <button type="button" class="slash-popover-item split-slash-btn" data-slash="/new">
+                  <span class="slash-cmd-name">/new</span>
+                  <span class="slash-cmd-desc">새 대화</span>
+                </button>
+              </div>
+              <button type="submit" class="send-circle-btn split-send-btn" aria-label="전송" title="전송">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M9 10l-5 5 5 5"/><path d="M20 4v7a4 4 0 0 1-4 4H4"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+        </form>
+      </footer>
     </section>
   `).join("");
 
@@ -6088,7 +6920,7 @@ function mountMultiStage() {
     paneEl.addEventListener("pointerdown", () => focusSplitSlot(i));
     paneEl.addEventListener("click", (e) => {
       if (!isDesktopViewport()) return;
-      if (e.target.closest("button, a, select, input, textarea, [data-file-path], label")) return;
+      if (e.target.closest("button, a, select, input, textarea, [data-file-path], label, .popover-menu, .att-pill")) return;
       if (window.getSelection()?.toString()) return;
       const inputEl = paneEl.querySelector(".split-prompt-input");
       if (inputEl && !inputEl.disabled) {
@@ -6178,19 +7010,83 @@ function mountMultiStage() {
       if (target) openLocalFileViewer(target.dataset.filePath, target);
     });
 
+    const slashTrigger = paneEl.querySelector(".split-slash-trigger");
+    const slashPop = paneEl.querySelector(".split-slash-popover");
+    if (slashPop && slashTrigger) {
+      slashPop.addEventListener("toggle", (e) => {
+        const isOpen = e.newState === "open";
+        slashTrigger.setAttribute("aria-expanded", isOpen ? "true" : "false");
+        if (isOpen) {
+          focusSplitSlot(i);
+          positionPopoverFallback(slashPop, slashTrigger, "right");
+        }
+      });
+    }
+
     for (const sBtn of paneEl.querySelectorAll(".split-slash-btn")) {
       sBtn.addEventListener("click", (e) => {
         e.stopPropagation();
+        slashPop?.hidePopover?.();
         const parsed = parseChannel(state.splitSlots[i]);
-        if (parsed.kind === "herdr") runHerdrSlash(sBtn.dataset.slash, parsed.id);
+        if (parsed.kind === "herdr") runHerdrSlash(sBtn.dataset.slash, parsed.id, { slotIdx: i });
+      });
+    }
+
+    const effortTrigger = paneEl.querySelector(".split-effort-trigger");
+    const effortPop = paneEl.querySelector(".split-effort-popover");
+    const effortList = paneEl.querySelector(".split-effort-popover-list");
+    if (effortPop && effortTrigger) {
+      effortPop.addEventListener("toggle", (e) => {
+        const isOpen = e.newState === "open";
+        effortTrigger.setAttribute("aria-expanded", isOpen ? "true" : "false");
+        if (isOpen) {
+          focusSplitSlot(i);
+          positionPopoverFallback(effortPop, effortTrigger, "left");
+        }
+      });
+    }
+    if (effortList) {
+      effortList.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const btn = e.target.closest("[data-effort-level]");
+        if (!btn) return;
+        const lv = btn.dataset.effortLevel || "";
+        const chKey = state.splitSlots[i];
+        const parsed = parseChannel(chKey);
+        const pane = parsed.kind === "herdr" ? getActiveHerdrPane(chKey) : null;
+        if (!lv || !pane) return;
+        effortPop?.hidePopover?.();
+        applyHerdrEffortChange(pane, lv, {
+          trigger: paneEl.querySelector(".split-effort-trigger"),
+          labelEl: paneEl.querySelector(".split-effort-label"),
+          flashKey: `split:${i}`,
+          showToast: (text, kind, durationMs) => showSplitComposerToast(i, text, kind, durationMs),
+        });
       });
     }
 
     const form = paneEl.querySelector(".split-composer");
     const ta = paneEl.querySelector(".split-prompt-input");
+    const sketchBtn = paneEl.querySelector(".split-sketch-btn");
+    const voiceBtn = paneEl.querySelector(".split-voice-btn");
     const attachBtn = paneEl.querySelector(".split-attach-btn");
     const fileInput = paneEl.querySelector(".split-file-input");
     ta.value = state.splitDrafts[i] || "";
+    if (ta.value) scheduleTextareaResize(ta, 110);
+
+    sketchBtn?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      focusSplitSlot(i);
+      openSketchModalForSlot(i);
+    });
+    if (voiceBtn) {
+      voiceBtn.hidden = false;
+      voiceBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        focusSplitSlot(i);
+        voiceController.trigger(makeSplitVoiceTarget(i));
+      });
+    }
 
     attachBtn?.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -6381,7 +7277,7 @@ async function submitSplitComposer(slotIdx) {
     } else if (cur.kind === "herdr") {
       const parsedSlash = !attachments.length ? parseHerdrSlashInput(content) : { base: "", full: "" };
       if (parsedSlash.base) {
-        await runHerdrSlash(parsedSlash.full, cur.id);
+        await runHerdrSlash(parsedSlash.full, cur.id, { slotIdx });
       } else {
         await api(`/api/herdr/panes/${encodeURIComponent(cur.id)}/send`, {
           method: "POST",
@@ -6404,6 +7300,7 @@ async function submitSplitComposer(slotIdx) {
         }),
       });
     }
+    prevAttachments.forEach(revokeAttachmentPreview);
   } catch (err) {
     ta.value = prevText;
     state.splitDrafts[slotIdx] = prevText;
@@ -6431,7 +7328,8 @@ function renderSplitSlot(slotIdx, { forceScroll = false, metaOnly = false } = {}
   const roomNewBtn = paneEl.querySelector(".split-room-new-btn");
   const roomEditBtn = paneEl.querySelector(".split-room-edit-btn");
   const termBtn = paneEl.querySelector(".split-term-btn");
-  const slashGrp = paneEl.querySelector(".split-slash-group");
+  const slashTrigger = paneEl.querySelector(".split-slash-trigger");
+  const slashPop = paneEl.querySelector(".split-slash-popover");
   const ta = paneEl.querySelector(".split-prompt-input");
 
   const optsSig = `${chKey}|${state.herdrPanes.map((p) => `${p.pane_id}:${p.terminal_name || ""}:${p.account || ""}:${p.model || ""}`).join(",")}|${state.agents.filter((a) => a.enabled).map((a) => a.id).join(",")}|${(state.rooms || []).map((r) => `${r.id}:${r.name}`).join(",")}`;
@@ -6441,17 +7339,22 @@ function renderSplitSlot(slotIdx, { forceScroll = false, metaOnly = false } = {}
     selectEl.value = chKey;
   }
 
+  let herdrPane = null;
   if (cur.kind === "herdr") {
-    const pane = getActiveHerdrPane(chKey);
+    herdrPane = getActiveHerdrPane(chKey);
+    const pane = herdrPane;
     const st = herdrStatusMeta(pane);
     const isOmo = pane?.agent === "pi";
     const isShell = pane?.agent === "shell";
     avatarEl.textContent = isOmo ? "Om" : isShell ? "$_" : ">_";
     avatarEl.setAttribute("style", avatarStyle(st.color));
     const { name, model, task } = pane ? splitHerdrLabel(pane) : { name: cur.id, model: "", task: "" };
+    const hasBottomModelFoot = Boolean(pane && ["agy", "pi"].includes(String(pane.agent || "")));
     const convMeta = getTranscriptUsageMeta(pane);
     const convSuffix = convMeta ? ` · ${convMeta.turns}턴(${convMeta.pct}%)` : "";
-    const baseModelText = model && task ? `${model} · ${task}` : model || task || (pane?.pane_id || cur.id);
+    const baseModelText = hasBottomModelFoot
+      ? (task || pane?.pane_id || cur.id)
+      : (model && task ? `${model} · ${task}` : model || task || (pane?.pane_id || cur.id));
     modelEl.textContent = `${baseModelText}${convSuffix}`;
     modelEl.title = convMeta ? `${baseModelText} · ${convMeta.tooltip}` : baseModelText;
     tagEl.className = `agent-tag split-status-tag ${st.cls}`;
@@ -6461,11 +7364,6 @@ function renderSplitSlot(slotIdx, { forceScroll = false, metaOnly = false } = {}
     if (roomNewBtn) roomNewBtn.hidden = true;
     if (roomEditBtn) roomEditBtn.hidden = true;
     termBtn.hidden = !pane;
-    const allowedSlash = getAllowedSlashCommandsForPane(pane);
-    slashGrp.hidden = allowedSlash.length === 0;
-    for (const sBtn of slashGrp.querySelectorAll(".split-slash-btn")) {
-      sBtn.hidden = !allowedSlash.includes(sBtn.dataset.slash);
-    }
     ta.placeholder = pane?.agent === "shell"
       ? `${name} 명령 입력 (예: agy -c)…`
       : `${name} 에게 지시 입력…`;
@@ -6482,7 +7380,6 @@ function renderSplitSlot(slotIdx, { forceScroll = false, metaOnly = false } = {}
     if (roomNewBtn) roomNewBtn.hidden = true;
     if (roomEditBtn) roomEditBtn.hidden = true;
     termBtn.hidden = true;
-    slashGrp.hidden = true;
     ta.placeholder = ag ? `${shortAgentLabel(ag)} 에게 지시 입력…` : "지시 입력…";
   } else if (cur.kind === "room") {
     const room = (state.rooms || []).find((r) => r.id === cur.id);
@@ -6504,9 +7401,36 @@ function renderSplitSlot(slotIdx, { forceScroll = false, metaOnly = false } = {}
     if (roomNewBtn) roomNewBtn.hidden = !room;
     if (roomEditBtn) roomEditBtn.hidden = !room;
     termBtn.hidden = true;
-    slashGrp.hidden = true;
     ta.placeholder = "단톡방 메시지 입력 (@멘션 · /new로 새 대화)…";
   }
+
+  const allowedSlash = cur.kind === "herdr" ? getAllowedSlashCommandsForPane(herdrPane) : [];
+  if (slashTrigger) {
+    slashTrigger.hidden = allowedSlash.length === 0;
+    if (allowedSlash.length > 0) {
+      slashTrigger.title = herdrPane?.agent === "pi"
+        ? "터미널 명령 (/model, /efforts, /compact, /new)"
+        : "터미널 명령 (/usage, /model, /compact, /new)";
+    } else {
+      slashPop?.hidePopover?.();
+    }
+  }
+  if (slashPop) {
+    for (const sBtn of slashPop.querySelectorAll(".split-slash-btn")) {
+      sBtn.hidden = !allowedSlash.includes(sBtn.dataset.slash);
+    }
+  }
+
+  syncEffortFootUi({
+    pane: cur.kind === "herdr" ? herdrPane : null,
+    foot: paneEl.querySelector(".split-model-foot"),
+    modelNameEl: paneEl.querySelector(".split-model-name"),
+    trigger: paneEl.querySelector(".split-effort-trigger"),
+    labelEl: paneEl.querySelector(".split-effort-label"),
+    pop: paneEl.querySelector(".split-effort-popover"),
+    headEl: paneEl.querySelector(".split-effort-popover-head"),
+    listEl: paneEl.querySelector(".split-effort-popover-list"),
+  });
 
   renderStepsBarInto(paneEl.querySelector(".split-steps-bar"), chKey);
   renderQuestionCardInto(paneEl.querySelector(".split-question-card"), chKey);
@@ -6752,12 +7676,22 @@ $("#btn-overview-mode")?.addEventListener("click", () => {
 });
 
 let _lastDesktopState = isDesktopViewport();
+let _lastResizeWidth = window.innerWidth;
+let _collapseResizeTimer = 0;
 window.addEventListener("resize", () => {
   const nowDesktop = isDesktopViewport();
   if (nowDesktop !== _lastDesktopState) {
     _lastDesktopState = nowDesktop;
     syncWorkspaceLayout({ forceScroll: true });
     renderSidebar();
+  }
+  if (window.innerWidth !== _lastResizeWidth) {
+    _lastResizeWidth = window.innerWidth;
+    if (_collapseResizeTimer) clearTimeout(_collapseResizeTimer);
+    _collapseResizeTimer = setTimeout(() => {
+      _collapseResizeTimer = 0;
+      remeasureVisibleFeedsCollapse();
+    }, 180);
   }
 });
 
@@ -7022,98 +7956,364 @@ bootstrap().then(() => {
 });
 
 
-// === Group Rooms, Pickle Passkey QR & Inline Effort UI ===
-let _composerToastTimer = null;
-function showComposerToast(msg, kind = "ok") {
-  const el = $("#composer-toast");
+// === Effort Popover, Toast, Readability Controls & Sketch Modal ===
+let composerToastTimer = null;
+const splitToastTimers = new Map();
+let effortChangingPaneId = "";
+const effortBadgeFlashTimers = new Map();
+let effortPopoverBound = false;
+
+const EFFORT_SHORT_LABEL = {
+  minimal: "min",
+  low: "low",
+  medium: "med",
+  high: "high",
+  xhigh: "xhigh",
+  max: "max",
+  off: "off",
+};
+
+const EFFORT_BRIEF_DESC = {
+  minimal: "최소 추론",
+  low: "빠름",
+  medium: "균형",
+  high: "깊은 추론",
+  xhigh: "최대 추론",
+  max: "최고 한계",
+};
+
+function showComposerToastInto(el, prevTimer, setTimer, baseClass, text, kind = "info", durationMs = 3400) {
   if (!el) return;
-  if (_composerToastTimer) clearTimeout(_composerToastTimer);
-  el.textContent = msg;
-  el.className = `composer-toast is-${kind}`;
-  el.hidden = false;
-  _composerToastTimer = setTimeout(() => {
-    el.hidden = true;
-  }, 2600);
+  if (prevTimer) {
+    clearTimeout(prevTimer);
+    setTimer(null);
+  }
+  el.textContent = String(text || "");
+  el.className = `${baseClass} is-${kind}`;
+  el.hidden = !text;
+  if (text && durationMs > 0) {
+    const tid = setTimeout(() => {
+      el.hidden = true;
+      setTimer(null);
+    }, durationMs);
+    setTimer(tid);
+  }
 }
 
-function extractBaseModelName(modelStr) {
-  const raw = String(modelStr || "").trim();
-  if (!raw) return "";
-  return raw.replace(/\s*\([^)]*\)\s*$/, "").trim() || raw;
+function showComposerToast(text, kind = "info", durationMs = 3400) {
+  showComposerToastInto(
+    $("#composer-toast"),
+    composerToastTimer,
+    (tid) => { composerToastTimer = tid; },
+    "composer-toast",
+    text,
+    kind,
+    durationMs,
+  );
 }
 
-function syncComposerEffortUi() {
-  const foot = $("#composer-model-foot");
-  const nameEl = $("#composer-model-name");
-  const triggerBtn = $("#btn-effort-trigger");
-  const labelEl = $("#effort-trigger-label");
-  if (!foot || !nameEl || !triggerBtn || !labelEl) return;
+function showSplitComposerToast(slotIdx, text, kind = "info", durationMs = 3400) {
+  const el = getSplitPaneEl(slotIdx)?.querySelector(".split-composer-toast");
+  if (!el) return;
+  showComposerToastInto(
+    el,
+    splitToastTimers.get(slotIdx) || null,
+    (tid) => {
+      if (tid) splitToastTimers.set(slotIdx, tid);
+      else splitToastTimers.delete(slotIdx);
+    },
+    "composer-toast split-composer-toast",
+    text,
+    kind,
+    durationMs,
+  );
+}
 
-  const cur = parseChannel(state.activeChannel);
-  if (cur.kind !== "herdr") {
-    foot.hidden = true;
+function flashEffortTriggerEl(trigger, key, kind) {
+  if (!trigger) return;
+  const prev = effortBadgeFlashTimers.get(key);
+  if (prev) {
+    clearTimeout(prev);
+    effortBadgeFlashTimers.delete(key);
+  }
+  trigger.classList.remove("is-confirmed", "is-error");
+  if (kind === "confirmed") trigger.classList.add("is-confirmed");
+  if (kind === "error") trigger.classList.add("is-error");
+  const tid = setTimeout(() => {
+    trigger.classList.remove("is-confirmed", "is-error");
+    effortBadgeFlashTimers.delete(key);
+  }, 2200);
+  effortBadgeFlashTimers.set(key, tid);
+}
+
+function positionPopoverFallback(pop, trigger, align = "left") {
+  if (!pop || !trigger || CSS.supports("position-area: block-start")) return;
+  const rect = trigger.getBoundingClientRect();
+  pop.style.bottom = `${Math.max(8, window.innerHeight - rect.top + 8)}px`;
+  pop.style.top = "auto";
+  if (align === "right") {
+    pop.style.right = `${Math.max(8, window.innerWidth - rect.right)}px`;
+    pop.style.left = "auto";
+  } else {
+    pop.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - 220))}px`;
+    pop.style.right = "auto";
+  }
+}
+
+function extractBaseModelName(pane) {
+  if (!pane) return "";
+  const raw = String(pane.model || "").trim();
+  if (!raw) return pane.agent === "pi" ? "OmO" : "agy";
+  const cleaned = raw
+    .replace(/\s*[·:]\s*(minimal|low|medium|high|xhigh|max|off)\s*$/i, "")
+    .replace(/\s*\((minimal|low|medium|high|xhigh|max|off)\)\s*$/i, "")
+    .trim();
+  return cleaned || raw;
+}
+
+function extractEffortFromPane(pane) {
+  if (!pane) return "";
+  const explicit = String(pane.effort || "").trim().toLowerCase();
+  if (explicit) return explicit;
+  const m = String(pane.model || "").match(/\b(minimal|low|medium|high|xhigh|max|off)\b/gi);
+  return m && m.length ? m[m.length - 1].toLowerCase() : "";
+}
+
+async function applyHerdrEffortChange(pane, lv, { trigger, labelEl, flashKey, showToast }) {
+  if (!lv || !pane) return;
+  const busy = isHerdrPaneBusy(pane, `herdr:${pane.pane_id}`);
+  const curEffort = extractEffortFromPane(pane);
+  if (busy || effortChangingPaneId === pane.pane_id) return;
+  if (lv === curEffort) {
+    showToast(`이미 ${lv} 상태입니다.`, "info", 2000);
     return;
   }
-  const pane = getActiveHerdrPane();
-  if (!pane || (pane.agent !== "agy" && pane.agent !== "pi")) {
-    foot.hidden = true;
-    return;
-  }
-  const modelStr = String(pane.model || "").trim();
-  const baseName = extractBaseModelName(modelStr);
-  const effMatch = modelStr.toLowerCase().match(/\b(minimal|xhigh|medium|high|low|max|off)\b/);
-  const currentEffort = effMatch ? effMatch[1] : (pane.agent === "agy" ? "high" : "medium");
 
-  nameEl.textContent = baseName || (pane.agent === "pi" ? "OmO" : "AGY");
-  labelEl.textContent = currentEffort;
-  foot.hidden = false;
+  effortChangingPaneId = pane.pane_id;
+  if (trigger) trigger.disabled = true;
+  if (labelEl) labelEl.textContent = "…";
+  showToast(`⚡ Effort를 ${lv}(으)로 변경 중…`, "info", 10000);
 
-  const listEl = $("#effort-popover-list");
-  const headEl = $("#effort-popover-head");
-  if (headEl) headEl.textContent = `${nameEl.textContent} · 추론 강도`;
-  if (listEl) {
-    const levels = pane.agent === "pi"
-      ? ["minimal", "low", "medium", "high", "xhigh", "max", "off"]
-      : ["low", "medium", "high", "xhigh"];
-    listEl.innerHTML = levels
-      .map(
-        (lv) => `
-      <button type="button" class="effort-pop-opt ${lv === currentEffort ? "is-active" : ""}" data-effort-lv="${lv}">
-        <span>${lv}</span>
-        <span>${lv === currentEffort ? "✓" : ""}</span>
-      </button>
-    `
-      )
-      .join("");
-    for (const opt of listEl.querySelectorAll("[data-effort-lv]")) {
-      opt.addEventListener("click", () => applyEffortChange(opt.dataset.effortLv));
-    }
-  }
-}
-
-async function applyEffortChange(level) {
-  const cur = parseChannel(state.activeChannel);
-  if (cur.kind !== "herdr") return;
-  $("#effort-popover")?.hidePopover?.();
-  const triggerBtn = $("#btn-effort-trigger");
-  if (triggerBtn) triggerBtn.disabled = true;
   try {
-    const res = await api(`/api/herdr/panes/${encodeURIComponent(cur.id)}/effort`, {
+    const res = await api(`/api/herdr/panes/${encodeURIComponent(pane.pane_id)}/effort`, {
       method: "POST",
-      body: JSON.stringify({ effort: level }),
+      body: JSON.stringify({ effort: lv }),
     });
-    showComposerToast(`추론 강도 변경됨: ${res.effort || level}`, "ok");
-    const panesRes = await api("/api/herdr/panes");
-    if (Array.isArray(panesRes.panes)) {
-      state.herdrPanes = panesRes.panes;
+    effortChangingPaneId = "";
+    if (Array.isArray(res.panes)) {
+      state.herdrPanes = res.panes;
+      renderSidebar();
       syncStageHeader();
     }
+    syncComposerEffortBar();
+    refreshSplitSlotsByChannel(`herdr:${pane.pane_id}`, { metaOnly: true });
+    flashEffortTriggerEl(trigger, flashKey, "confirmed");
+    const prev = res.previous_effort || curEffort || "?";
+    const next = res.effort || lv;
+    const modelTag = res.model ? ` (${res.model})` : "";
+    showToast(`✓ Effort 변경 확인: ${prev} → ${next}${modelTag}`, "success", 3800);
   } catch (err) {
-    showComposerToast(err.message || "추론 강도 변경 실패", "err");
-  } finally {
-    if (triggerBtn) triggerBtn.disabled = false;
+    effortChangingPaneId = "";
+    syncComposerEffortBar();
+    refreshSplitSlotsByChannel(`herdr:${pane.pane_id}`, { metaOnly: true });
+    flashEffortTriggerEl(trigger, flashKey, "error");
+    showToast(`⚠️ ${err.message}`, "error", 4800);
   }
 }
+
+function syncEffortFootUi({ pane, foot, modelNameEl, trigger, labelEl, pop, headEl, listEl }) {
+  if (!foot || !trigger || !labelEl) return;
+  const agent = String(pane?.agent || "");
+  if (!pane || !["agy", "pi"].includes(agent)) {
+    foot.hidden = true;
+    pop?.hidePopover?.();
+    return;
+  }
+
+  foot.hidden = false;
+  if (modelNameEl) {
+    const baseName = extractBaseModelName(pane);
+    modelNameEl.textContent = baseName;
+    modelNameEl.title = pane.model || baseName;
+  }
+  const busy = isHerdrPaneBusy(pane, `herdr:${pane.pane_id}`);
+  const changing = effortChangingPaneId === pane.pane_id;
+  const curEffort = extractEffortFromPane(pane);
+
+  trigger.disabled = busy || changing;
+  labelEl.textContent = changing ? "변경 중…" : (EFFORT_SHORT_LABEL[curEffort] || curEffort || "effort");
+  trigger.title = busy
+    ? "작업 중에는 Effort를 변경할 수 없습니다"
+    : `추론 강도(Effort): ${curEffort || "미확인"} (클릭해서 변경)`;
+
+  if (!pop || !listEl) return;
+  const sig = `${pane.pane_id}|${agent}|${curEffort}|${busy}|${pane.model || ""}`;
+  if (pop.dataset.renderSig === sig) return;
+  pop.dataset.renderSig = sig;
+
+  if (headEl) {
+    headEl.textContent = `${pane.model || agent} · 현재 ${curEffort || "미확인"}`;
+  }
+
+  const choices = agent === "pi"
+    ? ["minimal", "low", "medium", "high", "xhigh", "max"]
+    : ["low", "medium", "high", "xhigh"];
+
+  listEl.innerHTML = choices
+    .map((lv) => {
+      const isCur = lv === curEffort;
+      const desc = EFFORT_BRIEF_DESC[lv] || "";
+      return `
+        <button type="button" class="effort-popover-item ${isCur ? "is-current" : ""}" data-effort-level="${lv}" role="menuitem" ${busy ? "disabled" : ""}>
+          <span class="effort-popover-main">
+            <span class="effort-popover-name">${lv}</span>
+            <span class="effort-popover-desc">${desc}</span>
+          </span>
+          ${isCur ? `<span class="effort-popover-badge">✓ 현재</span>` : ""}
+        </button>
+      `;
+    })
+    .join("");
+}
+
+function bindEffortPopoverEvents() {
+  if (effortPopoverBound) return;
+  effortPopoverBound = true;
+  const pop = $("#effort-popover");
+  const listEl = $("#effort-popover-list");
+  const trigger = $("#btn-effort-trigger");
+
+  if (pop && trigger) {
+    pop.addEventListener("toggle", (e) => {
+      const isOpen = e.newState === "open";
+      trigger.setAttribute("aria-expanded", isOpen ? "true" : "false");
+      if (isOpen) positionPopoverFallback(pop, trigger, "left");
+    });
+  }
+
+  if (listEl) {
+    listEl.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-effort-level]");
+      if (!btn) return;
+      const lv = btn.dataset.effortLevel || "";
+      const pane = getActiveHerdrPane();
+      if (!lv || !pane) return;
+      pop?.hidePopover?.();
+      applyHerdrEffortChange(pane, lv, {
+        trigger,
+        labelEl: $("#effort-trigger-label"),
+        flashKey: "single",
+        showToast: showComposerToast,
+      });
+    });
+  }
+}
+
+function syncComposerEffortBar() {
+  bindEffortPopoverEvents();
+  const cur = parseChannel(state.activeChannel);
+  syncEffortFootUi({
+    pane: cur.kind === "herdr" ? getActiveHerdrPane() : null,
+    foot: $("#composer-model-foot"),
+    modelNameEl: $("#composer-model-name"),
+    trigger: $("#btn-effort-trigger"),
+    labelEl: $("#effort-trigger-label"),
+    pop: $("#effort-popover"),
+    headEl: $("#effort-popover-head"),
+    listEl: $("#effort-popover-list"),
+  });
+}
+
+applyReadScale(loadSavedReadScale());
+
+$("#btn-read-scale")?.addEventListener("click", () => {
+  const cur = document.body.dataset.readScale === "large" ? "large" : "normal";
+  applyReadScale(cur === "large" ? "normal" : "large", { persist: true, remeasure: true });
+});
+
+function copyTextFallback(text) {
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    document.execCommand("copy");
+  } catch {
+    // Ignore unsupported fallback
+  } finally {
+    ta.remove();
+  }
+}
+
+document.addEventListener("click", async (e) => {
+  const msgToggle = e.target.closest(".msg-collapse-toggle");
+  if (msgToggle) {
+    e.stopPropagation();
+    const row = msgToggle.closest(".msg-row.is-agent");
+    const bodyEl = row?.querySelector(":scope > .msg-doc > .msg-doc-body");
+    if (!row || !bodyEl) return;
+    const willExpand = bodyEl.classList.contains("is-collapsed");
+    const key = row.dataset.msgCollapseKey || "";
+    _rememberToggleState(_msgExpandState, key, willExpand);
+    bodyEl.classList.toggle("is-collapsed", !willExpand);
+    msgToggle.setAttribute("aria-expanded", String(willExpand));
+    msgToggle.textContent = willExpand ? "간략히 접기" : "전체 펼치기";
+    const feed = row.closest(".chat-feed, .split-chat-feed");
+    feed?._updateMinimapActive?.();
+    if (!willExpand && feed) {
+      const fRect = feed.getBoundingClientRect();
+      const rRect = row.getBoundingClientRect();
+      if (rRect.top < fRect.top) {
+        row.scrollIntoView({ block: "nearest" });
+      }
+    }
+    return;
+  }
+
+  const codeToggle = e.target.closest(".md-code-toggle-btn");
+  if (codeToggle) {
+    e.stopPropagation();
+    const wrap = codeToggle.closest(".md-code-wrap.is-collapsible");
+    if (!wrap) return;
+    const willExpand = wrap.classList.contains("is-collapsed");
+    const stateKey = wrap.dataset.codeStateKey || "";
+    _rememberToggleState(_codeExpandState, stateKey, willExpand);
+    wrap.classList.toggle("is-collapsed", !willExpand);
+    codeToggle.setAttribute("aria-expanded", String(willExpand));
+    const lines = wrap.dataset.codeLines || "";
+    codeToggle.textContent = willExpand ? `코드 접기 (${lines}줄)` : `코드 전체 보기 (${lines}줄)`;
+    const feed = wrap.closest(".chat-feed, .split-chat-feed");
+    feed?._updateMinimapActive?.();
+    return;
+  }
+
+  const copyBtn = e.target.closest(".md-code-copy-btn");
+  if (copyBtn) {
+    e.stopPropagation();
+    const wrap = copyBtn.closest(".md-code-wrap");
+    const codeText = wrap?.querySelector("pre code")?.textContent ?? "";
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(codeText);
+      } catch {
+        copyTextFallback(codeText);
+      }
+    } else {
+      copyTextFallback(codeText);
+    }
+    copyBtn.textContent = "복사됨";
+    copyBtn.classList.add("is-copied");
+    if (copyBtn._copiedTimer) clearTimeout(copyBtn._copiedTimer);
+    copyBtn._copiedTimer = setTimeout(() => {
+      copyBtn._copiedTimer = 0;
+      copyBtn.textContent = "복사";
+      copyBtn.classList.remove("is-copied");
+    }, 1500);
+  }
+});
 
 function renderGroupRoomsSidebar() {
   const listEl = $("#room-list");
@@ -7407,3 +8607,615 @@ $("#btn-pickle-qr-logout")?.addEventListener("click", async () => {
   renderPickleQrState(null, res.session);
 });
 $("#btn-pickle-qr-close")?.addEventListener("click", () => $("#pickle-qr-dialog")?.close());
+
+// ── 내장 초경량 HTML5 Canvas 그림판 모달 (스케치 + 사진 위 덧그리기) ──
+(function initSketchModal() {
+  const triggerBtn = $("#btn-sketch");
+  const dlg = $("#sketch-dialog");
+  const canvasWrap = $("#sketch-canvas-wrap");
+  const bgCanvas = $("#sketch-bg-canvas");
+  const drawCanvas = $("#sketch-draw-canvas");
+  const previewCanvas = $("#sketch-preview-canvas");
+  const bgInput = $("#sketch-bg-input");
+  const bgBtn = $("#btn-sketch-bg");
+  const bgClearBtn = $("#btn-sketch-bg-clear");
+  const cancelBtn = $("#btn-sketch-cancel");
+  const attachBtn = $("#btn-sketch-attach");
+  const undoBtn = $("#btn-sketch-undo");
+  const clearBtn = $("#btn-sketch-clear");
+  const toastEl = $("#sketch-toast");
+  if (!triggerBtn || !dlg || !canvasWrap || !bgCanvas || !drawCanvas || !previewCanvas) return;
+
+  const bgCtx = bgCanvas.getContext("2d");
+  const drawCtx = drawCanvas.getContext("2d", { willReadFrequently: true });
+  const previewCtx = previewCanvas.getContext("2d");
+  if (!bgCtx || !drawCtx || !previewCtx) return;
+
+  const toolBtns = $$("[data-sketch-tool]");
+  const colorBtns = $$("[data-sketch-color]");
+  const widthBtns = $$("[data-sketch-width]");
+
+  const MAX_UNDO = 30;
+  const DEFAULT_COLOR = "#e11d48";
+  const DEFAULT_WIDTH = 5;
+
+  let tool = "pen";
+  let lastDrawTool = "pen";
+  let color = DEFAULT_COLOR;
+  let strokeWidth = DEFAULT_WIDTH;
+  let bgImage = null;
+  let bgObjectUrl = "";
+  let undoStack = [];
+  let logicalW = 0;
+  let logicalH = 0;
+  let dpr = 1;
+  let activePointerId = null;
+  let startPt = null;
+  let lastPt = null;
+  let midPt = null;
+  let toastTimer = null;
+  let exporting = false;
+  let targetSlotIdx = null;
+
+  function showSketchToast(text, kind = "info", durationMs = 2800) {
+    if (!toastEl) return;
+    if (toastTimer) {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    toastEl.textContent = String(text || "");
+    toastEl.className = `sketch-toast${kind === "error" ? " is-error" : ""}`;
+    toastEl.hidden = !text;
+    if (text && durationMs > 0) {
+      toastTimer = setTimeout(() => {
+        toastEl.hidden = true;
+        toastTimer = null;
+      }, durationMs);
+    }
+  }
+
+  function clearBgObjectUrl() {
+    if (bgObjectUrl) {
+      URL.revokeObjectURL(bgObjectUrl);
+      bgObjectUrl = "";
+    }
+  }
+
+  function captureCanvas(src) {
+    const snap = document.createElement("canvas");
+    snap.width = src.width;
+    snap.height = src.height;
+    const ctx = snap.getContext("2d");
+    if (ctx && src.width > 0 && src.height > 0) {
+      ctx.drawImage(src, 0, 0);
+    }
+    return snap;
+  }
+
+  function releaseSnapshot(snap) {
+    if (snap) {
+      snap.width = 0;
+      snap.height = 0;
+    }
+  }
+
+  function canvasHasInk(canvas) {
+    if (!canvas.width || !canvas.height) return false;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return false;
+    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i] !== 0) return true;
+    }
+    return false;
+  }
+
+  function setCtxTransform(ctx) {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  function clearPreview() {
+    if (!previewCanvas.width || !previewCanvas.height) return;
+    previewCtx.save();
+    previewCtx.setTransform(1, 0, 0, 1, 0, 0);
+    previewCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
+    previewCtx.restore();
+  }
+
+  function clearDrawLayer() {
+    if (!drawCanvas.width || !drawCanvas.height) return;
+    drawCtx.save();
+    drawCtx.setTransform(1, 0, 0, 1, 0, 0);
+    drawCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
+    drawCtx.restore();
+  }
+
+  function renderBgCanvas() {
+    if (!bgCanvas.width || !bgCanvas.height) return;
+    bgCtx.save();
+    bgCtx.setTransform(1, 0, 0, 1, 0, 0);
+    bgCtx.fillStyle = "#ffffff";
+    bgCtx.fillRect(0, 0, bgCanvas.width, bgCanvas.height);
+    if (bgImage && bgImage.naturalWidth > 0 && bgImage.naturalHeight > 0) {
+      bgCtx.imageSmoothingEnabled = true;
+      bgCtx.imageSmoothingQuality = "high";
+      const scale = Math.min(bgCanvas.width / bgImage.naturalWidth, bgCanvas.height / bgImage.naturalHeight);
+      const w = bgImage.naturalWidth * scale;
+      const h = bgImage.naturalHeight * scale;
+      const x = (bgCanvas.width - w) / 2;
+      const y = (bgCanvas.height - h) / 2;
+      bgCtx.drawImage(bgImage, x, y, w, h);
+    }
+    bgCtx.restore();
+  }
+
+  function syncToolbarUi() {
+    for (const btn of toolBtns) {
+      const active = btn.dataset.sketchTool === tool;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    }
+    for (const btn of colorBtns) {
+      const active = btn.dataset.sketchColor === color;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    }
+    for (const btn of widthBtns) {
+      const active = Number(btn.dataset.sketchWidth) === strokeWidth;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    }
+  }
+
+  function syncActionButtons() {
+    if (undoBtn) undoBtn.disabled = undoStack.length === 0;
+    if (clearBtn) clearBtn.disabled = !canvasHasInk(drawCanvas);
+    if (bgClearBtn) bgClearBtn.hidden = !bgImage;
+  }
+
+  function pushUndoSnapshot() {
+    if (!drawCanvas.width || !drawCanvas.height) return;
+    undoStack.push(captureCanvas(drawCanvas));
+    while (undoStack.length > MAX_UNDO) {
+      releaseSnapshot(undoStack.shift());
+    }
+    syncActionButtons();
+  }
+
+  function undoSketch() {
+    if (!undoStack.length || !drawCanvas.width || !drawCanvas.height) return;
+    const snap = undoStack.pop();
+    drawCtx.save();
+    drawCtx.setTransform(1, 0, 0, 1, 0, 0);
+    drawCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
+    if (snap && snap.width > 0 && snap.height > 0) {
+      drawCtx.imageSmoothingEnabled = true;
+      drawCtx.imageSmoothingQuality = "high";
+      drawCtx.drawImage(snap, 0, 0, drawCanvas.width, drawCanvas.height);
+    }
+    drawCtx.restore();
+    releaseSnapshot(snap);
+    clearPreview();
+    syncActionButtons();
+  }
+
+  function resizeCanvases({ force = false } = {}) {
+    if (!dlg.open) return;
+    const rect = drawCanvas.getBoundingClientRect();
+    const nextW = Math.max(1, Math.round(rect.width || canvasWrap.clientWidth));
+    const nextH = Math.max(1, Math.round(rect.height || canvasWrap.clientHeight));
+    const nextDpr = Math.min(window.devicePixelRatio || 1, 2);
+    const nextPxW = Math.max(1, Math.round(nextW * nextDpr));
+    const nextPxH = Math.max(1, Math.round(nextH * nextDpr));
+    if (
+      !force
+      && drawCanvas.width === nextPxW
+      && drawCanvas.height === nextPxH
+      && dpr === nextDpr
+      && logicalW === nextW
+      && logicalH === nextH
+    ) {
+      return;
+    }
+
+    let prevDrawSnap = null;
+    if (drawCanvas.width > 0 && drawCanvas.height > 0 && canvasHasInk(drawCanvas)) {
+      prevDrawSnap = captureCanvas(drawCanvas);
+    }
+
+    logicalW = nextW;
+    logicalH = nextH;
+    dpr = nextDpr;
+    for (const c of [bgCanvas, drawCanvas, previewCanvas]) {
+      c.width = nextPxW;
+      c.height = nextPxH;
+    }
+    setCtxTransform(drawCtx);
+    setCtxTransform(previewCtx);
+    renderBgCanvas();
+
+    if (prevDrawSnap) {
+      drawCtx.save();
+      drawCtx.setTransform(1, 0, 0, 1, 0, 0);
+      drawCtx.imageSmoothingEnabled = true;
+      drawCtx.imageSmoothingQuality = "high";
+      drawCtx.drawImage(prevDrawSnap, 0, 0, nextPxW, nextPxH);
+      drawCtx.restore();
+      releaseSnapshot(prevDrawSnap);
+    }
+    syncActionButtons();
+  }
+
+  function resetSketchState() {
+    while (undoStack.length) {
+      releaseSnapshot(undoStack.pop());
+    }
+    bgImage = null;
+    clearBgObjectUrl();
+    activePointerId = null;
+    startPt = null;
+    lastPt = null;
+    midPt = null;
+    tool = "pen";
+    lastDrawTool = "pen";
+    color = DEFAULT_COLOR;
+    strokeWidth = DEFAULT_WIDTH;
+    targetSlotIdx = null;
+    clearPreview();
+    clearDrawLayer();
+    renderBgCanvas();
+    showSketchToast("");
+    syncToolbarUi();
+    syncActionButtons();
+  }
+
+  function getCanvasPoint(e) {
+    const rect = drawCanvas.getBoundingClientRect();
+    const w = rect.width || logicalW || 1;
+    const h = rect.height || logicalH || 1;
+    return {
+      x: ((e.clientX - rect.left) / w) * logicalW,
+      y: ((e.clientY - rect.top) / h) * logicalH,
+    };
+  }
+
+  function effectiveWidth(activeTool, width) {
+    return activeTool === "eraser" ? Math.max(width * 2.5, 10) : width;
+  }
+
+  function applyFreehandStyle(ctx, activeTool, strokeColor, width) {
+    const w = effectiveWidth(activeTool, width);
+    if (activeTool === "eraser") {
+      ctx.globalCompositeOperation = "destination-out";
+      ctx.strokeStyle = "rgba(0,0,0,1)";
+      ctx.fillStyle = "rgba(0,0,0,1)";
+    } else {
+      ctx.globalCompositeOperation = "source-over";
+      ctx.strokeStyle = strokeColor;
+      ctx.fillStyle = strokeColor;
+    }
+    ctx.lineWidth = w;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    return w;
+  }
+
+  function drawArrowShape(ctx, x1, y1, x2, y2, strokeColor, width) {
+    const dist = Math.hypot(x2 - x1, y2 - y1);
+    if (dist < 2) return false;
+    const angle = Math.atan2(y2 - y1, x2 - x1);
+    const headLen = Math.min(Math.max(12, width * 3.2), dist * 0.65);
+    const spread = Math.PI / 6;
+
+    ctx.save();
+    ctx.globalCompositeOperation = "source-over";
+    ctx.strokeStyle = strokeColor;
+    ctx.lineWidth = width;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.moveTo(x2 - headLen * Math.cos(angle - spread), y2 - headLen * Math.sin(angle - spread));
+    ctx.lineTo(x2, y2);
+    ctx.lineTo(x2 - headLen * Math.cos(angle + spread), y2 - headLen * Math.sin(angle + spread));
+    ctx.stroke();
+    ctx.restore();
+    return true;
+  }
+
+  function drawRectShape(ctx, x1, y1, x2, y2, strokeColor, width) {
+    const w = Math.abs(x2 - x1);
+    const h = Math.abs(y2 - y1);
+    if (Math.hypot(w, h) < 2) return false;
+    ctx.save();
+    ctx.globalCompositeOperation = "source-over";
+    ctx.strokeStyle = strokeColor;
+    ctx.lineWidth = width;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.strokeRect(Math.min(x1, x2), Math.min(y1, y2), w, h);
+    ctx.restore();
+    return true;
+  }
+
+  function drawShapePreview(pt) {
+    clearPreview();
+    if (!startPt) return;
+    if (tool === "arrow") {
+      drawArrowShape(previewCtx, startPt.x, startPt.y, pt.x, pt.y, color, strokeWidth);
+    } else if (tool === "rect") {
+      drawRectShape(previewCtx, startPt.x, startPt.y, pt.x, pt.y, color, strokeWidth);
+    }
+  }
+
+  function loadBackgroundFromFile(file, { sourceLabel = "사진" } = {}) {
+    if (!file) return;
+    if (file.type && !file.type.startsWith("image/")) {
+      showSketchToast("이미지 파일만 불러올 수 있어요.", "error");
+      return;
+    }
+    const nextUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      clearBgObjectUrl();
+      bgObjectUrl = nextUrl;
+      bgImage = img;
+      renderBgCanvas();
+      syncActionButtons();
+      showSketchToast(`${sourceLabel}을 배경으로 불러왔어요.`);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(nextUrl);
+      showSketchToast("이미지를 불러오지 못했어요.", "error");
+    };
+    img.src = nextUrl;
+  }
+
+  drawCanvas.addEventListener("pointerdown", (e) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (activePointerId !== null) return;
+    e.preventDefault();
+    if (!logicalW || !logicalH) resizeCanvases({ force: true });
+
+    activePointerId = e.pointerId;
+    try {
+      drawCanvas.setPointerCapture(e.pointerId);
+    } catch {}
+
+    const pt = getCanvasPoint(e);
+    startPt = pt;
+    lastPt = pt;
+    midPt = pt;
+
+    if (tool === "pen" || tool === "eraser") {
+      pushUndoSnapshot();
+      drawCtx.save();
+      const w = applyFreehandStyle(drawCtx, tool, color, strokeWidth);
+      drawCtx.beginPath();
+      drawCtx.arc(pt.x, pt.y, w / 2, 0, Math.PI * 2);
+      drawCtx.fill();
+      drawCtx.restore();
+    }
+  });
+
+  drawCanvas.addEventListener("pointermove", (e) => {
+    if (activePointerId !== e.pointerId) return;
+    e.preventDefault();
+    const pt = getCanvasPoint(e);
+
+    if (tool === "pen" || tool === "eraser") {
+      const nextMid = { x: (lastPt.x + pt.x) / 2, y: (lastPt.y + pt.y) / 2 };
+      drawCtx.save();
+      applyFreehandStyle(drawCtx, tool, color, strokeWidth);
+      drawCtx.beginPath();
+      drawCtx.moveTo(midPt.x, midPt.y);
+      drawCtx.quadraticCurveTo(lastPt.x, lastPt.y, nextMid.x, nextMid.y);
+      drawCtx.stroke();
+      drawCtx.restore();
+      lastPt = pt;
+      midPt = nextMid;
+    } else if (tool === "arrow" || tool === "rect") {
+      drawShapePreview(pt);
+      lastPt = pt;
+    }
+  });
+
+  function finishPointerStroke(e, cancelled = false) {
+    if (activePointerId !== e.pointerId) return;
+    try {
+      if (drawCanvas.hasPointerCapture?.(e.pointerId)) {
+        drawCanvas.releasePointerCapture(e.pointerId);
+      }
+    } catch {}
+    const pt = getCanvasPoint(e);
+    if (!cancelled) {
+      if (tool === "pen" || tool === "eraser") {
+        drawCtx.save();
+        applyFreehandStyle(drawCtx, tool, color, strokeWidth);
+        drawCtx.beginPath();
+        drawCtx.moveTo(midPt.x, midPt.y);
+        drawCtx.lineTo(pt.x, pt.y);
+        drawCtx.stroke();
+        drawCtx.restore();
+      } else if (tool === "arrow" && startPt) {
+        clearPreview();
+        if (Math.hypot(pt.x - startPt.x, pt.y - startPt.y) >= 2) {
+          pushUndoSnapshot();
+          drawArrowShape(drawCtx, startPt.x, startPt.y, pt.x, pt.y, color, strokeWidth);
+        }
+      } else if (tool === "rect" && startPt) {
+        clearPreview();
+        if (Math.hypot(pt.x - startPt.x, pt.y - startPt.y) >= 2) {
+          pushUndoSnapshot();
+          drawRectShape(drawCtx, startPt.x, startPt.y, pt.x, pt.y, color, strokeWidth);
+        }
+      }
+    } else {
+      clearPreview();
+    }
+
+    activePointerId = null;
+    startPt = null;
+    lastPt = null;
+    midPt = null;
+    syncActionButtons();
+  }
+
+  drawCanvas.addEventListener("pointerup", (e) => finishPointerStroke(e, false));
+  drawCanvas.addEventListener("pointercancel", (e) => finishPointerStroke(e, true));
+
+  for (const btn of toolBtns) {
+    btn.addEventListener("click", () => {
+      const nextTool = btn.dataset.sketchTool || "pen";
+      tool = nextTool;
+      if (nextTool !== "eraser") lastDrawTool = nextTool;
+      syncToolbarUi();
+    });
+  }
+
+  for (const btn of colorBtns) {
+    btn.addEventListener("click", () => {
+      color = btn.dataset.sketchColor || DEFAULT_COLOR;
+      if (tool === "eraser") tool = lastDrawTool;
+      syncToolbarUi();
+    });
+  }
+
+  for (const btn of widthBtns) {
+    btn.addEventListener("click", () => {
+      const w = Number(btn.dataset.sketchWidth);
+      if (w > 0) strokeWidth = w;
+      syncToolbarUi();
+    });
+  }
+
+  undoBtn?.addEventListener("click", () => undoSketch());
+
+  clearBtn?.addEventListener("click", () => {
+    if (!canvasHasInk(drawCanvas)) return;
+    pushUndoSnapshot();
+    clearPreview();
+    clearDrawLayer();
+    syncActionButtons();
+  });
+
+  bgBtn?.addEventListener("click", () => bgInput?.click());
+  bgInput?.addEventListener("change", () => {
+    const file = bgInput.files?.[0];
+    bgInput.value = "";
+    if (file) loadBackgroundFromFile(file, { sourceLabel: "사진" });
+  });
+
+  bgClearBtn?.addEventListener("click", () => {
+    if (!bgImage) return;
+    bgImage = null;
+    clearBgObjectUrl();
+    renderBgCanvas();
+    syncActionButtons();
+    showSketchToast("배경 사진만 지웠어요.");
+  });
+
+  _openSketchModalImpl = (slotIdx = null) => {
+    resetSketchState();
+    targetSlotIdx = Number.isInteger(slotIdx) ? slotIdx : null;
+    safeShowModal(dlg);
+    resizeCanvases({ force: true });
+  };
+
+  triggerBtn.addEventListener("click", () => openSketchModalForSlot(null));
+
+  cancelBtn?.addEventListener("click", () => dlg.close());
+
+  dlg.addEventListener("close", () => {
+    resetSketchState();
+  });
+
+  attachBtn?.addEventListener("click", async () => {
+    if (exporting) return;
+    const hasInk = canvasHasInk(drawCanvas);
+    const hasBg = Boolean(bgImage);
+    if (!hasInk && !hasBg) {
+      showSketchToast("먼저 그림을 그리거나 사진을 불러와 줘", "error");
+      return;
+    }
+
+    exporting = true;
+    attachBtn.disabled = true;
+    try {
+      const out = document.createElement("canvas");
+      out.width = Math.max(1, drawCanvas.width);
+      out.height = Math.max(1, drawCanvas.height);
+      const outCtx = out.getContext("2d");
+      outCtx.fillStyle = "#ffffff";
+      outCtx.fillRect(0, 0, out.width, out.height);
+      if (hasBg && bgCanvas.width > 0 && bgCanvas.height > 0) {
+        outCtx.drawImage(bgCanvas, 0, 0, out.width, out.height);
+      }
+      if (drawCanvas.width > 0 && drawCanvas.height > 0) {
+        outCtx.drawImage(drawCanvas, 0, 0, out.width, out.height);
+      }
+      const blob = await new Promise((resolve) => out.toBlob(resolve, "image/png"));
+      releaseSnapshot(out);
+      if (!blob) {
+        showSketchToast("PNG 이미지 생성에 실패했어요.", "error");
+        return;
+      }
+
+      const now = new Date();
+      const pad = (n) => String(n).padStart(2, "0");
+      const fname = `sketch_${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}.png`;
+      const file = new File([blob], fname, { type: "image/png" });
+      const slotIdx = targetSlotIdx;
+      const uploadPromise = Number.isInteger(slotIdx)
+        ? uploadSplitFiles(slotIdx, [file])
+        : uploadFiles([file]);
+      dlg.close();
+      uploadPromise.catch((err) => {
+        if (Number.isInteger(slotIdx)) {
+          showSplitComposerToast(slotIdx, `스케치 업로드 실패: ${err.message}`, "error", 5000);
+        } else {
+          showComposerToast(`스케치 업로드 실패: ${err.message}`, "error", 5000);
+        }
+      });
+    } finally {
+      exporting = false;
+      attachBtn.disabled = false;
+    }
+  });
+
+  dlg.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "z") {
+      e.preventDefault();
+      undoSketch();
+    }
+  });
+
+  document.addEventListener("paste", (e) => {
+    if (!dlg.open) return;
+    const files = [...(e.clipboardData?.files || [])];
+    let imgFile = files.find((f) => (f.type || "").startsWith("image/")) || null;
+    if (!imgFile && e.clipboardData?.items) {
+      for (const item of e.clipboardData.items) {
+        if (item.kind === "file" && (item.type || "").startsWith("image/")) {
+          imgFile = item.getAsFile();
+          if (imgFile) break;
+        }
+      }
+    }
+    if (!imgFile) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    loadBackgroundFromFile(imgFile, { sourceLabel: "클립보드 이미지" });
+  });
+
+  if (typeof ResizeObserver !== "undefined") {
+    const ro = new ResizeObserver(() => {
+      if (dlg.open) resizeCanvases();
+    });
+    ro.observe(canvasWrap);
+  }
+  window.addEventListener("resize", () => {
+    if (dlg.open) resizeCanvases();
+  });
+})();

@@ -71,11 +71,15 @@ from .novel_service import load_novel_status
 from .config_store import ConfigStore
 from .file_service import (
     DEFAULT_ALLOWED_ROOTS,
+    MIN_FREE_BYTES_AFTER_UPLOAD,
     build_content_disposition,
     classify_file,
+    describe_uploaded_file,
     get_default_allowed_roots,
+    has_upload_headroom,
     list_directory,
     list_roots,
+    open_upload_target,
     read_file_preview,
     resolve_safe_path,
     save_uploaded_file,
@@ -90,6 +94,7 @@ from .git_bus import (
 )
 from .notifier import send_notifications
 from .storage import HubStorage
+from .voice_transcribe import VoiceError, decode_audio, transcribe_sync
 
 logging.basicConfig(
     level=logging.INFO,
@@ -116,6 +121,8 @@ def is_allowed_ip(host: str | None) -> bool:
         addr = ipaddress.ip_address(clean)
     except ValueError:
         return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
     return any(addr in net for net in ALLOWED_NETWORKS)
 
 
@@ -964,31 +971,34 @@ def create_app(
 
     @app.get("/api/bootstrap")
     async def api_bootstrap():
-        cfg = runtime.store.get_all()
-        repo = cfg["settings"].get("shared_git_repo", "")
-        inbox = scan_inbox(repo) if repo and Path(repo).exists() else {"items": [], "counts": {"open": 0, "wip": 0, "hold": 0, "done": 0}}
-        commits = get_recent_commits(repo, limit=20) if repo and Path(repo).exists() else []
-        rooms = runtime.storage.list_group_rooms()
-        pickle_sessions = {
-            a["id"]: runtime.pickle.session_info(a["id"])
-            for a in cfg["agents"]
-            if a.get("driver") == "pickle_sse" or a.get("id") in {"cherry", "macaron", "jelly"}
-        }
-        return {
-            "settings": cfg["settings"],
-            "agents": cfg["agents"],
-            "workspaces": cfg.get("workspaces") or {"tabs": [], "active_id": ""},
-            "rooms": rooms,
-            "room_statuses": {r["id"]: runtime.group_rooms.get_room_status(r["id"]) for r in rooms},
-            "pickle_sessions": pickle_sessions,
-            "agent_status": runtime.agent_status,
-            "inbox": inbox,
-            "commits": commits,
-            "messages": runtime.storage.list_messages(None, limit=150),
-            "wake_logs": runtime.storage.list_wake_logs(limit=40),
-            "agy_processes": list_running_agy_processes(),
-            "herdr_panes": list_herdr_agents(),
-        }
+        def _collect_sync() -> dict[str, Any]:
+            cfg = runtime.store.get_all()
+            repo = cfg["settings"].get("shared_git_repo", "")
+            inbox = scan_inbox(repo) if repo and Path(repo).exists() else {"items": [], "counts": {"open": 0, "wip": 0, "hold": 0, "done": 0}}
+            commits = get_recent_commits(repo, limit=20) if repo and Path(repo).exists() else []
+            rooms = runtime.storage.list_group_rooms()
+            pickle_sessions = {
+                a["id"]: runtime.pickle.session_info(a["id"])
+                for a in cfg["agents"]
+                if a.get("driver") == "pickle_sse" or a.get("id") in {"cherry", "macaron", "jelly"}
+            }
+            return {
+                "settings": cfg["settings"],
+                "agents": cfg["agents"],
+                "workspaces": cfg.get("workspaces") or {"tabs": [], "active_id": ""},
+                "rooms": rooms,
+                "room_statuses": {r["id"]: runtime.group_rooms.get_room_status(r["id"]) for r in rooms},
+                "pickle_sessions": pickle_sessions,
+                "agent_status": runtime.agent_status,
+                "inbox": inbox,
+                "commits": commits,
+                "messages": runtime.storage.list_messages(None, limit=150),
+                "wake_logs": runtime.storage.list_wake_logs(limit=40),
+                "agy_processes": list_running_agy_processes(),
+                "herdr_panes": list_herdr_agents(),
+            }
+
+        return await asyncio.to_thread(_collect_sync)
 
     @app.post("/api/agents")
     async def api_create_agent(payload: dict[str, Any]):
@@ -1037,6 +1047,15 @@ def create_app(
     async def api_send(payload: dict[str, Any]):
         return await runtime.handle_send(payload)
 
+    @app.post("/api/voice/transcribe")
+    async def api_voice_transcribe(payload: dict[str, Any]):
+        try:
+            audio, mime = decode_audio(payload)
+            text = await asyncio.to_thread(transcribe_sync, audio, mime)
+        except VoiceError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc))
+        return {"ok": True, "text": text}
+
     @app.post("/api/agents/{agent_id}/wake")
     async def api_wake_agent(agent_id: str, payload: dict[str, Any] | None = None):
         body = payload or {}
@@ -1055,12 +1074,16 @@ def create_app(
             raise HTTPException(status_code=404, detail="Agent not found")
         drv = ag["driver"]
         if drv == "local_agy":
-            res = check_agy_binary(ag.get("herdr_match", ""))
-            res["processes"] = len(list_running_agy_processes())
+            def _check_local_agy() -> dict[str, Any]:
+                out = check_agy_binary(ag.get("herdr_match", ""))
+                out["processes"] = len(list_running_agy_processes())
+                return out
+
+            res = await asyncio.to_thread(_check_local_agy)
         elif drv == "muse_ws":
             res = await runtime.muse_ws.health_check(ag)
         elif drv == "pickle_sse":
-            res = await runtime.pickle.health_check(ag)
+            res = await runtime.pickle.health_check(agent_id)
         else:
             repo = runtime.store.get_settings().get("shared_git_repo", "")
             rem = await async_get_remote_head_sha(repo)
@@ -1306,11 +1329,11 @@ def create_app(
             raise HTTPException(status_code=400, detail=res.get("error") or "Effort 변경 실패")
         fresh_panes = await asyncio.to_thread(list_herdr_agents)
         await runtime.ws.broadcast("herdr_updated", {"panes": fresh_panes})
-        return res
+        return {**res, "panes": fresh_panes}
 
     @app.get("/api/herdr/panes")
     async def api_herdr_panes():
-        return {"panes": list_herdr_agents()}
+        return {"panes": await asyncio.to_thread(list_herdr_agents)}
 
     @app.get("/api/herdr/panes/{pane_id}/history")
     async def api_herdr_history(pane_id: str, limit: int = Query(30, ge=5, le=100)):
@@ -1439,7 +1462,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=res.get("error"))
         fresh_panes = await asyncio.to_thread(list_herdr_agents)
         await runtime.ws.broadcast("herdr_updated", {"panes": fresh_panes})
-        return res
+        return {**res, "panes": fresh_panes}
 
     @app.post("/api/herdr/panes/{pane_id}/switch-account")
     async def api_herdr_switch_account(pane_id: str, payload: dict[str, Any]):
@@ -1696,7 +1719,7 @@ def create_app(
         )
         await runtime.ws.broadcast("message_created", user_msg)
 
-        is_busy = (pane_id in runtime._active_herdr_panes) or (pane.get("agent_status") == "working")
+        is_busy = (pane_id in runtime._active_herdr_panes) or ((pane.get("raw_agent_status") or pane.get("agent_status")) == "working")
         initial_reply_text = "앞 작업 완료 후 전송 대기 중..." if is_busy else "응답 생성 중..."
         reply_msg = runtime.storage.add_message(
             channel_id,
@@ -1872,35 +1895,75 @@ def create_app(
 
     @app.api_route("/api/files/raw", methods=["GET", "HEAD"])
     async def api_files_raw(path: str = Query(..., min_length=1), download: bool = Query(False)):
-        try:
+        def _inspect() -> tuple[Path, str]:
             resolved = resolve_safe_path(path, roots=runtime.file_roots, must_exist=True)
+            if not resolved.is_file():
+                raise ValueError("일반 파일이 아닙니다.")
+            _kind, mime = classify_file(resolved)
+            return resolved, mime
+
+        try:
+            resolved, mime = await asyncio.to_thread(_inspect)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if not resolved.is_file():
-            raise HTTPException(status_code=400, detail="일반 파일이 아닙니다.")
-        _kind, mime = classify_file(resolved)
-        as_attachment = bool(download) or resolved.suffix.lower() in {".apk", ".aab", ".dmg", ".pkg", ".ipa"}
+        suffix_low = resolved.suffix.lower()
+        mime_low = (mime or "").lower()
+        attach_exts = {".apk", ".aab", ".dmg", ".pkg", ".ipa", ".html", ".htm", ".shtml", ".xhtml", ".xht", ".xml", ".xsl", ".xslt", ".mhtml", ".mht"}
+        sandbox_exts = {".svg", ".svgz", ".html", ".htm", ".shtml", ".xhtml", ".xht", ".xml", ".xsl", ".xslt", ".mhtml", ".mht"}
+        is_active_mime = any(tok in mime_low for tok in ("html", "xml", "svg"))
+        as_attachment = bool(download) or suffix_low in attach_exts or ("html" in mime_low or ("xml" in mime_low and "svg" not in mime_low))
         headers = {
             "X-Content-Type-Options": "nosniff",
             "Content-Disposition": build_content_disposition(resolved.name, attachment=as_attachment),
         }
-        if resolved.suffix.lower() == ".svg":
-            headers["Content-Security-Policy"] = "sandbox"
+        if suffix_low in sandbox_exts or is_active_mime or (
+            not as_attachment and suffix_low not in {".pdf", ".mp4", ".webm", ".mov", ".m4a", ".mp3", ".wav", ".ogg"}
+        ):
+            headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
         return FileResponse(str(resolved), media_type=mime, headers=headers)
 
     @app.post("/api/files/upload")
     async def api_files_upload(request: Request, filename: str = Query("")):
         fname = (filename or request.headers.get("x-filename") or "upload.bin").strip()
-        data = await request.body()
         uploads_dir = runtime.file_roots.get("uploads") or get_default_allowed_roots()["uploads"]
+        gib = MIN_FREE_BYTES_AFTER_UPLOAD // (1024 ** 3)
+        low_disk_msg = f"디스크 여유 공간이 {gib}GB 아래로 떨어질 수 있어 업로드를 중단했습니다."
+        incoming = 0
+        cl_raw = request.headers.get("content-length")
+        if cl_raw is not None:
+            try:
+                incoming = int(cl_raw)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="올바르지 않은 Content-Length 헤더입니다.") from exc
+            if incoming < 0:
+                raise HTTPException(status_code=400, detail="올바르지 않은 Content-Length 헤더입니다.")
+        if not await asyncio.to_thread(has_upload_headroom, uploads_dir, incoming):
+            raise HTTPException(status_code=507, detail=low_disk_msg)
+
+        path, fh = await asyncio.to_thread(open_upload_target, fname, uploads_dir=uploads_dir)
+        written = 0
+        last_check = 0
         try:
-            saved = await asyncio.to_thread(save_uploaded_file, fname, data, uploads_dir=uploads_dir)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            async for chunk in request.stream():
+                await asyncio.to_thread(fh.write, chunk)
+                written += len(chunk)
+                if written - last_check >= 64 * 1024 * 1024:
+                    last_check = written
+                    if not await asyncio.to_thread(has_upload_headroom, uploads_dir, 0):
+                        raise HTTPException(status_code=507, detail=low_disk_msg)
+        except BaseException:
+            fh.close()
+            path.unlink(missing_ok=True)
+            raise
+        fh.close()
+        if written == 0:
+            path.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="빈 파일은 업로드할 수 없습니다.")
+        saved = await asyncio.to_thread(describe_uploaded_file, path)
         return {"ok": True, "file": saved}
 
     _cockpit_refresh_lock = asyncio.Lock()

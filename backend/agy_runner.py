@@ -1760,6 +1760,295 @@ def detect_active_task_steps(
     return extract_task_steps_from_steps(tail_steps, session_id=session_id)
 
 
+_BG_TASK_START_RE = re.compile(
+    r"^(?:Created At:[^\n]*\n)?Tool is running as a background task with task id:\s*([A-Za-z0-9._:/-]+)\s*(?:\n|$)"
+)
+_BG_TIMER_DESC_RE = re.compile(r"^Timer:\s*([^,\n]+)", re.IGNORECASE)
+_BG_TIMER_UNIT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|h|m|s)(?![a-z])", re.IGNORECASE)
+_BG_SENDER_RE = re.compile(r"\bsender=([A-Za-z0-9._:/-]+)")
+_BG_CREATED_AT_RE = re.compile(r"^Created At:\s*([^\n]+)")
+_BG_TASK_DONE_RE = re.compile(
+    r'Task id\s+"([^"]+)"\s+(?:finished|completed|failed|cancelled|canceled|stopped|killed|exited|timed out)',
+    re.IGNORECASE,
+)
+_BG_TASK_STILL_RE = re.compile(
+    r"sender=([^\s]+).*?Background command is still running",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _parse_timer_duration_sec(raw: str) -> int:
+    """Parse timer duration strings like '30s', '3m', '1m 30s', '1h 2m 3s', '1h30m', '90' into seconds."""
+    txt = str(raw or "").strip()
+    if not txt:
+        return 0
+    if re.fullmatch(r"\d+(?:\.\d+)?", txt):
+        return int(float(txt))
+    matches = _BG_TIMER_UNIT_RE.findall(txt)
+    if not matches:
+        return 0
+    unit_sec = {"h": 3600.0, "m": 60.0, "s": 1.0, "ms": 0.001}
+    total = 0.0
+    for num_str, unit in matches:
+        total += float(num_str) * unit_sec[unit.lower()]
+    return int(total)
+
+
+def _unquote_tool_arg(val: Any) -> str:
+    """Decode transcript tool_calls arg values that may be JSON-encoded strings."""
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        s = val.strip()
+        if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, str):
+                    return parsed.strip()
+            except Exception:
+                return s[1:-1].strip()
+        return s
+    return str(val).strip()
+
+
+def _task_id_matches(target: str, candidate: str) -> bool:
+    """Match full '<conv>/task-N' or short 'task-N' task identifiers safely."""
+    if not target or not candidate:
+        return False
+    if target == candidate:
+        return True
+    if "/" not in target and candidate.endswith("/" + target):
+        return True
+    if "/" not in candidate and target.endswith("/" + candidate):
+        return True
+    return False
+
+
+def _parse_iso_utc_ts(raw: str) -> float:
+    from datetime import datetime
+
+    txt = (raw or "").strip()
+    if not txt:
+        return 0.0
+    try:
+        return datetime.fromisoformat(txt.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return 0.0
+
+
+def extract_active_background_tasks_from_steps(
+    steps: list[dict[str, Any]],
+    *,
+    now_ts: float | None = None,
+    max_idle_sec: float = 2700.0,
+) -> list[dict[str, Any]]:
+    """Return active (uncompleted, non-daemon, non-stale) background tasks since the last USER_INPUT."""
+    if not steps:
+        return []
+    now = float(now_ts if now_ts is not None else time.time())
+    last_user_idx = -1
+    for i, s in enumerate(steps):
+        if isinstance(s, dict) and s.get("type") == "USER_INPUT":
+            last_user_idx = i
+    scoped = steps[last_user_idx + 1 :] if last_user_idx >= 0 else steps
+
+    started: dict[str, dict[str, Any]] = {}
+    finished_ids: set[str] = set()
+    daemon_descs: set[str] = set()
+    pending_schedules: list[dict[str, Any]] = []
+
+    for s in scoped:
+        if not isinstance(s, dict):
+            continue
+        stype = s.get("type")
+        source = s.get("source")
+        content = str(s.get("content") or "")
+
+        if stype == "PLANNER_RESPONSE" and source == "MODEL":
+            for tc in s.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                tname = str(tc.get("name") or "")
+                args = tc.get("args") or {}
+                if not isinstance(args, dict):
+                    continue
+                if tname in {"run_command", "schedule"}:
+                    is_daemon_raw = _unquote_tool_arg(args.get("IsDaemon")).lower()
+                    if args.get("IsDaemon") is True or is_daemon_raw == "true":
+                        hint = _unquote_tool_arg(args.get("CommandLine") or args.get("Prompt"))
+                        if hint:
+                            daemon_descs.add(hint.splitlines()[0][:80])
+                        continue
+                    if tname == "schedule":
+                        prompt_str = _unquote_tool_arg(args.get("Prompt"))
+                        dur_raw = _unquote_tool_arg(args.get("DurationSeconds"))
+                        dur_sec = 0
+                        if dur_raw:
+                            try:
+                                dur_sec = max(0, int(float(dur_raw)))
+                            except (ValueError, TypeError):
+                                dur_sec = 0
+                        cond_raw = _unquote_tool_arg(args.get("TimerCondition"))
+                        cond_lower = cond_raw.lower()
+                        if not cond_raw or cond_lower == "never":
+                            timer_cond = ""
+                        elif cond_lower == "any":
+                            timer_cond = "any"
+                        else:
+                            timer_cond = cond_raw
+                        pending_schedules.append(
+                            {
+                                "prompt": prompt_str,
+                                "duration_sec": dur_sec,
+                                "timer_condition": timer_cond,
+                            }
+                        )
+                elif tname == "manage_task" and _unquote_tool_arg(args.get("Action")).lower() == "kill":
+                    tid = _unquote_tool_arg(args.get("TaskId"))
+                    if tid:
+                        finished_ids.add(tid)
+            continue
+
+        if stype == "GENERIC":
+            m = _BG_TASK_START_RE.match(content)
+            if m:
+                tid = m.group(1).strip()
+                desc = ""
+                m_desc = re.search(r"Task Description:\s*(.+)", content)
+                if m_desc:
+                    desc = m_desc.group(1).strip()[:120]
+                if desc and any(d and (d in desc or desc in d) for d in daemon_descs):
+                    continue
+                ts = _parse_iso_utc_ts(str(s.get("created_at") or ""))
+                if ts <= 0:
+                    m_ca = _BG_CREATED_AT_RE.match(content)
+                    if m_ca:
+                        ts = _parse_iso_utc_ts(m_ca.group(1).strip())
+                m_timer = _BG_TIMER_DESC_RE.match(desc)
+                is_timer = bool(m_timer) or desc.lower().startswith("timer:")
+                timer_sec = _parse_timer_duration_sec(m_timer.group(1)) if m_timer else 0
+                timer_condition = ""
+                if is_timer:
+                    matched_sched: dict[str, Any] | None = None
+                    m_prompt = re.search(r",\s*Prompt:\s*(.+)$", desc)
+                    desc_prompt = m_prompt.group(1).strip() if m_prompt else ""
+                    if desc_prompt:
+                        for idx, sched in enumerate(pending_schedules):
+                            sp = str(sched.get("prompt") or "").strip()
+                            if not sp:
+                                continue
+                            sp_first = sp.splitlines()[0].strip()
+                            if (
+                                sp == desc_prompt
+                                or sp.startswith(desc_prompt)
+                                or desc_prompt.startswith(sp_first)
+                            ):
+                                matched_sched = pending_schedules.pop(idx)
+                                break
+                    elif pending_schedules:
+                        matched_sched = pending_schedules.pop(0)
+                    if matched_sched is not None:
+                        if timer_sec <= 0:
+                            timer_sec = int(matched_sched.get("duration_sec") or 0)
+                        timer_condition = str(matched_sched.get("timer_condition") or "")
+                started[tid] = {
+                    "task_id": tid,
+                    "description": desc,
+                    "started_at": ts,
+                    "last_seen_at": ts,
+                    "_is_timer": is_timer,
+                    "_timer_sec": timer_sec,
+                    "_timer_condition": timer_condition,
+                }
+            continue
+
+        if stype == "SYSTEM_MESSAGE":
+            for tid in _BG_TASK_DONE_RE.findall(content):
+                finished_ids.add(tid.strip())
+            m_sender = _BG_SENDER_RE.search(content)
+            msg_sender = m_sender.group(1).strip() if m_sender else ""
+            if re.search(r"(?:finished with result|cancelled|canceled|killed|exited|timed out)", content, re.IGNORECASE):
+                if msg_sender:
+                    finished_ids.add(msg_sender)
+            m_still = _BG_TASK_STILL_RE.search(content)
+            if m_still:
+                tid = m_still.group(1).strip()
+                if tid in started:
+                    ts = _parse_iso_utc_ts(str(s.get("created_at") or ""))
+                    if ts > 0:
+                        started[tid]["last_seen_at"] = max(float(started[tid].get("last_seen_at") or 0.0), ts)
+            elif msg_sender and msg_sender in started and started[msg_sender].get("_is_timer"):
+                finished_ids.add(msg_sender)
+
+            for timer_tid, timer_info in started.items():
+                if timer_tid in finished_ids or not timer_info.get("_is_timer"):
+                    continue
+                cond = str(timer_info.get("_timer_condition") or "")
+                if not cond:
+                    continue
+                if cond == "any":
+                    finished_ids.add(timer_tid)
+                elif _task_id_matches(cond, msg_sender) or any(
+                    _task_id_matches(cond, fid) for fid in finished_ids
+                ):
+                    finished_ids.add(timer_tid)
+
+    active: list[dict[str, Any]] = []
+    for tid, info in started.items():
+        if any(_task_id_matches(tid, fid) for fid in finished_ids):
+            continue
+        if info.get("_is_timer"):
+            cond = str(info.get("_timer_condition") or "")
+            if cond and cond != "any" and any(_task_id_matches(cond, fid) for fid in finished_ids):
+                continue
+            timer_sec = int(info.get("_timer_sec") or 0)
+            started_at = float(info.get("started_at") or 0.0)
+            if timer_sec > 0 and started_at > 0 and (now - started_at) > (timer_sec + 30.0):
+                continue
+        last_seen = float(info.get("last_seen_at") or 0.0)
+        if last_seen > 0 and (now - last_seen) > max_idle_sec:
+            continue
+        active.append({k: v for k, v in info.items() if not k.startswith("_")})
+    return active
+
+
+def detect_active_background_tasks(
+    session_id: str,
+    *,
+    brain_dir: Path | None = None,
+    max_idle_sec: float = 2700.0,
+) -> list[dict[str, Any]]:
+    """Read tail of local transcript.jsonl and return active background tasks."""
+    if not session_id:
+        return []
+    compact_path = (brain_dir or BRAIN_DIR) / session_id / ".system_generated" / "logs" / "transcript.jsonl"
+    if not compact_path.exists():
+        return []
+    try:
+        size = compact_path.stat().st_size
+        if size > 131072:
+            with compact_path.open("rb") as fh:
+                fh.seek(-131072, os.SEEK_END)
+                chunk = fh.read().decode("utf-8", "replace")
+            raw_lines = chunk.splitlines()[1:]
+        else:
+            raw_lines = compact_path.read_text("utf-8", "replace").splitlines()
+    except OSError:
+        return []
+
+    tail_steps: list[dict[str, Any]] = []
+    for line in raw_lines[-100:]:
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            tail_steps.append(obj)
+    return extract_active_background_tasks_from_steps(tail_steps, max_idle_sec=max_idle_sec)
+
+
 def _format_pane_display_name(
     raw_title: str,
     task_title: str,
@@ -1934,7 +2223,9 @@ def _fetch_herdr_scope_panes(
 
         last_activity_at = 0.0
         raw_agent_status = "shell" if agent_kind == "shell" else ag.get("agent_status", "idle")
+        orig_terminal_status = raw_agent_status
         is_turn_active = raw_agent_status not in {"idle", "done", "shell"}
+        active_bg_tasks: list[dict[str, Any]] = []
         is_fresh_title = task_title.strip().lower() == "what is your project"
         is_fresh_agy = False
         if agent_kind == "agy" and not is_turn_active and is_fresh_title:
@@ -2023,6 +2314,15 @@ def _fetch_herdr_scope_panes(
                 except OSError:
                     pass
                 if agent_kind == "agy":
+                    if (
+                        raw_agent_status == "done"
+                        and last_activity_at > 0
+                        and (time.time() - last_activity_at) <= 2700.0
+                    ):
+                        active_bg_tasks = detect_active_background_tasks(session_id, brain_dir=base_brain)
+                        if active_bg_tasks:
+                            raw_agent_status = "working"
+                            is_turn_active = True
                     if raw_agent_status == "blocked":
                         pending_question = detect_terminal_approval_prompt(pane_id)
                     if pending_question is None:
@@ -2089,6 +2389,8 @@ def _fetch_herdr_scope_panes(
                 "machine": machine,
                 "agent": agent_kind,
                 "agent_status": agent_status,
+                "raw_agent_status": orig_terminal_status,
+                "background_tasks": active_bg_tasks or None,
                 "title": raw_title,
                 "terminal_name": terminal_name,
                 "pane_label": pane_label,
@@ -2097,6 +2399,7 @@ def _fetch_herdr_scope_panes(
                 "account": pane_account,
                 "account_email": pane_account_email,
                 "model": pane_model,
+                "effort": extract_pane_effort(pane_model),
                 "display_name": _format_pane_display_name(
                     raw_title,
                     task_title,
@@ -3511,6 +3814,13 @@ async def _run_herdr_cmd(args: list[str], timeout: int = 10) -> tuple[int, str, 
     return proc.returncode or 0, out.decode("utf-8", "replace").strip(), err.decode("utf-8", "replace").strip()
 
 
+def _pane_terminal_status(pane: dict[str, Any] | None) -> str:
+    """Return actual terminal status, falling back to agent_status for test mocks."""
+    if not pane:
+        return ""
+    return str(pane.get("raw_agent_status") or pane.get("agent_status") or "")
+
+
 async def run_herdr_pane_turn(
     pane_id: str,
     prompt: str,
@@ -3557,7 +3867,7 @@ async def run_herdr_pane_turn(
         wait_deadline = (time.monotonic() + float(wait_timeout)) if wait_timeout is not None else None
         wait_sleep = min(1.0, max(0.05, float(poll_interval)))
         last_wait_emit = 0.0
-        while target and target.get("agent_status") == "working":
+        while target and _pane_terminal_status(target) == "working":
             now = time.monotonic()
             if wait_deadline is not None and now >= wait_deadline:
                 break
@@ -3580,7 +3890,7 @@ async def run_herdr_pane_turn(
 
         if not target:
             return {"ok": False, "error": f"Herdr `{pane_id}` 팬이 닫혔습니다.", "duration_ms": int((time.monotonic() - t0) * 1000)}
-        if target.get("agent_status") == "working":
+        if _pane_terminal_status(target) == "working":
             return {"ok": False, "error": f"현재 `{target['display_name']}` 팬이 작업 중입니다.", "duration_ms": int((time.monotonic() - t0) * 1000)}
 
         session_id = target.get("session_id", "")
@@ -3753,7 +4063,7 @@ async def run_herdr_pane_turn(
                 last_max_step = -1
                 is_agy_transcript = cur_target.get("agent") == "agy"
                 last_activity = now
-            is_working = cur_target.get("agent_status") == "working"
+            is_working = _pane_terminal_status(cur_target) == "working"
             if is_working:
                 saw_working = True
 
@@ -3788,7 +4098,7 @@ async def run_herdr_pane_turn(
                     interrupt_idle_hits = 0
 
                 pending_q = extract_pending_ask_question_from_steps(new_steps, session_id=session_id)
-                if pending_q is None and cur_target.get("agent_status") == "blocked":
+                if pending_q is None and _pane_terminal_status(cur_target) == "blocked":
                     pending_q = await asyncio.to_thread(detect_terminal_approval_prompt, pane_id)
                 if pending_q:
                     last_activity = now
@@ -3892,10 +4202,10 @@ async def run_herdr_pane_turn(
                         }
                     )
 
-            is_done_state = cur_target.get("agent_status") in {"idle", "done", "shell"}
+            is_done_state = _pane_terminal_status(cur_target) in {"idle", "done", "shell"}
             if seen_user_input and latest_reply and is_done_state:
-                if is_agy_transcript and saw_working:
-                    await asyncio.sleep(0.25)
+                if is_agy_transcript and (saw_working or latest_reply_step >= 0):
+                    await asyncio.sleep(min(0.25, max(0.01, poll_interval)))
                     steps_final = await asyncio.to_thread(
                         read_transcript_steps,
                         session_id,

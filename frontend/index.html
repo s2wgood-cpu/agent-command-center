@@ -15,7 +15,7 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
-  <link rel="stylesheet" href="/static/styles.css?v=portable-v10">
+  <link rel="stylesheet" href="/static/styles.css?v=20261214-03">
 </head>
 <body>
   <div class="app-shell">
@@ -68,6 +68,16 @@
           <span class="ws-dot" aria-hidden="true"></span>
           <span id="ws-text">연결 중</span>
         </span>
+        <button
+          type="button"
+          id="btn-read-scale"
+          class="icon-btn read-scale-btn"
+          aria-label="글자 크기 전환"
+          aria-pressed="false"
+          title="글자 크기 전환 (보통 ↔ 크게)"
+        >
+          <span class="read-scale-glyph" aria-hidden="true">가</span>
+        </button>
         <button type="button" id="btn-toggle-sound" class="icon-btn sound-toggle-btn" aria-label="알림음 켜기/끄기" aria-pressed="false" title="완료·승인 알림음 (꺼짐)">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
@@ -190,8 +200,8 @@
         <section id="herdr-question-card" class="question-card" aria-label="에이전트 선택 질문" hidden></section>
 
         <footer class="composer-wrap">
+          <div id="composer-toast" class="composer-toast" role="status" aria-live="polite" hidden></div>
           <form id="composer-form" class="composer">
-            <div id="composer-toast" class="composer-toast" role="status" aria-live="polite" hidden></div>
             <div id="room-mention-bar" class="room-mention-bar" hidden></div>
             <div id="broadcast-bar" class="broadcast-bar" hidden></div>
             <div id="attachment-strip" class="attachment-strip" hidden></div>
@@ -204,58 +214,81 @@
                 placeholder="지시나 질문 입력…"
                 aria-label="지시 입력"
               ></textarea>
-              <input type="file" id="file-upload-input" multiple hidden>
-              <button type="button" id="btn-attach-file" class="icon-btn" aria-label="파일 첨부" title="이미지·MD·파일 첨부">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
-                </svg>
-              </button>
-              <button type="button" id="btn-slash-menu" class="icon-btn slash-menu-trigger" popovertarget="slash-cmd-popover" aria-label="터미널 명령" title="터미널 명령 (/usage, /model, /compact, /new)" aria-expanded="false" hidden>
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M18 15l-6-6-6 6"/>
-                </svg>
-              </button>
-              <div id="slash-cmd-popover" popover="auto" class="popover-menu slash-cmd-popover">
-                <button type="button" id="btn-cmd-usage" class="slash-popover-item">
-                  <span class="slash-cmd-name">/usage</span>
-                  <span class="slash-cmd-desc">사용량·쿼터</span>
-                </button>
-                <button type="button" id="btn-cmd-model" class="slash-popover-item">
-                  <span class="slash-cmd-name">/model</span>
-                  <span class="slash-cmd-desc">모델 변경</span>
-                </button>
-                <button type="button" id="btn-cmd-efforts" class="slash-popover-item" hidden>
-                  <span class="slash-cmd-name">/efforts</span>
-                  <span class="slash-cmd-desc">추론 강도</span>
-                </button>
-                <button type="button" id="btn-cmd-compact" class="slash-popover-item">
-                  <span class="slash-cmd-name">/compact</span>
-                  <span class="slash-cmd-desc">대화 압축</span>
-                </button>
-                <button type="button" id="btn-cmd-new" class="slash-popover-item">
-                  <span class="slash-cmd-name">/new</span>
-                  <span class="slash-cmd-desc">새 대화</span>
-                </button>
-              </div>
-              <button type="submit" id="btn-send" class="send-circle-btn" aria-label="전송" title="전송 (Enter 두 번)">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M9 10l-5 5 5 5"/>
-                  <path d="M20 4v7a4 4 0 0 1-4 4H4"/>
+              <button
+                type="button"
+                id="btn-sketch"
+                class="icon-btn sketch-trigger-btn"
+                aria-label="스케치 및 사진 위 덧그리기"
+                title="스케치 / 사진 위 덧그리기"
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 20h9"/>
+                  <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>
                 </svg>
               </button>
             </div>
-            <div id="composer-model-foot" class="composer-model-foot" hidden>
-              <span id="composer-model-name" class="composer-model-name"></span>
-              <span class="composer-model-sep" aria-hidden="true">·</span>
-              <button type="button" id="btn-effort-trigger" class="effort-inline-trigger" popovertarget="effort-popover" aria-label="추론 강도(Effort) 변경" aria-expanded="false" title="추론 강도(Effort) 변경">
-                <span id="effort-trigger-label" class="effort-trigger-label">high</span>
-                <svg class="effort-trigger-caret" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M18 15l-6-6-6 6"/>
-                </svg>
-              </button>
-              <div id="effort-popover" popover="auto" class="popover-menu effort-popover" role="menu" aria-label="추론 강도(Effort) 선택">
-                <div id="effort-popover-head" class="effort-popover-head"></div>
-                <div id="effort-popover-list" class="effort-popover-list"></div>
+            <div class="composer-footer">
+              <div id="composer-model-foot" class="composer-model-foot" hidden>
+                <span id="composer-model-name" class="composer-model-name"></span>
+                <span class="composer-model-sep" aria-hidden="true">·</span>
+                <button type="button" id="btn-effort-trigger" class="effort-inline-trigger" popovertarget="effort-popover" aria-label="추론 강도(Effort) 변경" aria-expanded="false" title="추론 강도(Effort) 변경">
+                  <span id="effort-trigger-label" class="effort-trigger-label">high</span>
+                  <svg class="effort-trigger-caret" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M18 15l-6-6-6 6"/>
+                  </svg>
+                </button>
+                <div id="effort-popover" popover="auto" class="popover-menu effort-popover" role="menu" aria-label="추론 강도(Effort) 선택">
+                  <div id="effort-popover-head" class="effort-popover-head"></div>
+                  <div id="effort-popover-list" class="effort-popover-list"></div>
+                </div>
+              </div>
+              <div class="composer-actions">
+                <button type="button" id="btn-voice" class="icon-btn voice-btn" aria-label="음성 입력" aria-pressed="false" title="음성 입력 (누르면 녹음, 다시 누르면 입력창에 받아쓰기)">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="9" y="2" width="6" height="12" rx="3"/>
+                    <path d="M5 11a7 7 0 0 0 14 0"/>
+                    <path d="M12 18v4"/>
+                  </svg>
+                </button>
+                <input type="file" id="file-upload-input" multiple hidden>
+                <button type="button" id="btn-attach-file" class="icon-btn" aria-label="파일 첨부" title="이미지·MD·파일 첨부">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
+                  </svg>
+                </button>
+                <button type="button" id="btn-slash-menu" class="icon-btn slash-menu-trigger" popovertarget="slash-cmd-popover" aria-label="터미널 명령" title="터미널 명령 (/usage, /model, /compact, /new)" aria-expanded="false" hidden>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M18 15l-6-6-6 6"/>
+                  </svg>
+                </button>
+                <div id="slash-cmd-popover" popover="auto" class="popover-menu slash-cmd-popover">
+                  <button type="button" id="btn-cmd-usage" class="slash-popover-item">
+                    <span class="slash-cmd-name">/usage</span>
+                    <span class="slash-cmd-desc">사용량·쿼터</span>
+                  </button>
+                  <button type="button" id="btn-cmd-model" class="slash-popover-item">
+                    <span class="slash-cmd-name">/model</span>
+                    <span class="slash-cmd-desc">모델 변경</span>
+                  </button>
+                  <button type="button" id="btn-cmd-efforts" class="slash-popover-item" hidden>
+                    <span class="slash-cmd-name">/efforts</span>
+                    <span class="slash-cmd-desc">추론 강도</span>
+                  </button>
+                  <button type="button" id="btn-cmd-compact" class="slash-popover-item">
+                    <span class="slash-cmd-name">/compact</span>
+                    <span class="slash-cmd-desc">대화 압축</span>
+                  </button>
+                  <button type="button" id="btn-cmd-new" class="slash-popover-item">
+                    <span class="slash-cmd-name">/new</span>
+                    <span class="slash-cmd-desc">새 대화</span>
+                  </button>
+                </div>
+                <button type="submit" id="btn-send" class="send-circle-btn" aria-label="전송" title="전송 (Enter 두 번)">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M9 10l-5 5 5 5"/>
+                    <path d="M20 4v7a4 4 0 0 1-4 4H4"/>
+                  </svg>
+                </button>
               </div>
             </div>
           </form>
@@ -680,6 +713,112 @@
     </form>
   </dialog>
 
-  <script type="module" src="/static/app.js?v=portable-v12"></script>
+  <!-- Native Modal: Sketch & Photo Annotation -->
+  <dialog id="sketch-dialog" class="sketch-dialog" aria-labelledby="sketch-dialog-title">
+    <div class="sketch-head">
+      <div class="sketch-head-left">
+        <h1 id="sketch-dialog-title">스케치</h1>
+        <input type="file" id="sketch-bg-input" accept="image/*" hidden>
+        <button type="button" id="btn-sketch-bg" class="btn btn-quiet btn-sm" title="사진 불러오기 (Ctrl/Cmd+V 붙여넣기 가능)">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="18" height="18" rx="3"/>
+            <circle cx="8.5" cy="8.5" r="1.5"/>
+            <path d="M21 15l-5-5L5 21"/>
+          </svg>
+          <span>사진 불러오기</span>
+        </button>
+        <button type="button" id="btn-sketch-bg-clear" class="btn btn-danger-soft btn-sm" hidden>배경 지우기</button>
+      </div>
+      <div class="sketch-head-actions">
+        <button type="button" id="btn-sketch-cancel" class="btn btn-quiet btn-sm">취소</button>
+        <button type="button" id="btn-sketch-attach" class="btn btn-primary btn-sm">첨부</button>
+      </div>
+    </div>
+
+    <div class="sketch-stage">
+      <div id="sketch-toast" class="sketch-toast" role="status" aria-live="polite" hidden></div>
+      <div id="sketch-canvas-wrap" class="sketch-canvas-wrap">
+        <canvas id="sketch-bg-canvas" class="sketch-canvas sketch-bg-canvas" aria-hidden="true"></canvas>
+        <canvas id="sketch-draw-canvas" class="sketch-canvas sketch-draw-canvas" aria-label="그림판 캔버스"></canvas>
+        <canvas id="sketch-preview-canvas" class="sketch-canvas sketch-preview-canvas" aria-hidden="true"></canvas>
+      </div>
+    </div>
+
+    <div class="sketch-toolbar" role="toolbar" aria-label="그리기 도구">
+      <div class="sketch-toolbar-row">
+        <div class="sketch-tool-group" role="group" aria-label="도구 선택">
+          <button type="button" class="sketch-tool-btn is-active" data-sketch-tool="pen" aria-pressed="true" title="펜">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 20h9"/>
+              <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>
+            </svg>
+            <span>펜</span>
+          </button>
+          <button type="button" class="sketch-tool-btn" data-sketch-tool="arrow" aria-pressed="false" title="화살표">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5 19L19 5"/>
+              <path d="M9 5h10v10"/>
+            </svg>
+            <span>화살표</span>
+          </button>
+          <button type="button" class="sketch-tool-btn" data-sketch-tool="rect" aria-pressed="false" title="네모">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="4" y="5" width="16" height="14" rx="1.5"/>
+            </svg>
+            <span>네모</span>
+          </button>
+          <button type="button" class="sketch-tool-btn" data-sketch-tool="eraser" aria-pressed="false" title="지우개 (그린 선만 지움)">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M20 20H7L3 16a1.5 1.5 0 0 1 0-2.1L13.1 3.8a1.5 1.5 0 0 1 2.1 0l5 5a1.5 1.5 0 0 1 0 2.1L11.1 20"/>
+              <path d="M6.5 11.5l6 6"/>
+            </svg>
+            <span>지우개</span>
+          </button>
+        </div>
+
+        <div class="sketch-action-group" role="group" aria-label="편집 액션">
+          <button type="button" id="btn-sketch-undo" class="sketch-action-btn" title="실행취소 (Ctrl/Cmd+Z)" aria-label="실행취소" disabled>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 7v6h6"/>
+              <path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/>
+            </svg>
+            <span>실행취소</span>
+          </button>
+          <button type="button" id="btn-sketch-clear" class="sketch-action-btn" title="그린 선 전체 지우기" aria-label="전체 지우기" disabled>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 6h18"/>
+              <path d="M8 6V4h8v2"/>
+              <path d="M19 6l-1 14H6L5 6"/>
+            </svg>
+            <span>전체 지우기</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="sketch-toolbar-row">
+        <div class="sketch-color-group" role="group" aria-label="색상 선택">
+          <button type="button" class="sketch-color-btn is-active" data-sketch-color="#e11d48" aria-pressed="true" aria-label="빨강" title="빨강" style="--swatch:#e11d48"></button>
+          <button type="button" class="sketch-color-btn" data-sketch-color="#111827" aria-pressed="false" aria-label="검정" title="검정" style="--swatch:#111827"></button>
+          <button type="button" class="sketch-color-btn" data-sketch-color="#2563eb" aria-pressed="false" aria-label="파랑" title="파랑" style="--swatch:#2563eb"></button>
+          <button type="button" class="sketch-color-btn" data-sketch-color="#16a34a" aria-pressed="false" aria-label="초록" title="초록" style="--swatch:#16a34a"></button>
+          <button type="button" class="sketch-color-btn" data-sketch-color="#ea580c" aria-pressed="false" aria-label="주황" title="주황" style="--swatch:#ea580c"></button>
+        </div>
+
+        <div class="sketch-width-group" role="group" aria-label="굵기 선택">
+          <button type="button" class="sketch-width-btn" data-sketch-width="2.5" aria-pressed="false" aria-label="얇게 (2.5px)" title="얇게">
+            <span class="sketch-width-dot" style="width:4px;height:4px"></span>
+          </button>
+          <button type="button" class="sketch-width-btn is-active" data-sketch-width="5" aria-pressed="true" aria-label="보통 (5px)" title="보통">
+            <span class="sketch-width-dot" style="width:7px;height:7px"></span>
+          </button>
+          <button type="button" class="sketch-width-btn" data-sketch-width="10" aria-pressed="false" aria-label="굵게 (10px)" title="굵게">
+            <span class="sketch-width-dot" style="width:11px;height:11px"></span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <script type="module" src="/static/app.js?v=20261214-03"></script>
 </body>
 </html>

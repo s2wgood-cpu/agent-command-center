@@ -20,6 +20,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 
 VALID_DRIVERS = {"git_poll", "local_agy", "muse_ws", "pickle_sse"}
 ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{3,8}$")
+
+
+def _sanitize_hex_color(raw: Any, default: str = "#6366f1") -> str:
+    cand = str(raw or "").strip()
+    return cand if _HEX_COLOR_RE.fullmatch(cand) else default
 
 
 class ConfigStore:
@@ -174,7 +180,7 @@ class ConfigStore:
             "default_mode": default_mode,
             "inbox_id": (payload.get("inbox_id") or base.get("inbox_id") or agent_id).strip().lower(),
             "enabled": bool(payload.get("enabled", base.get("enabled", True))),
-            "color": (payload.get("color") or base.get("color") or "#6366f1").strip(),
+            "color": _sanitize_hex_color(payload.get("color") or base.get("color"), "#6366f1"),
             "description": (payload.get("description") if "description" in payload else base.get("description", "")).strip(),
         }
         if driver == "git_poll":

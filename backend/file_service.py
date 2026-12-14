@@ -6,6 +6,7 @@ import datetime as dt
 import mimetypes
 import os
 import re
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -46,7 +47,15 @@ BLOCKED_NAMES = {
     "id_rsa",
     "id_ed25519",
     "credentials.json",
+    "pickle_sessions",
+    "muse_cookies",
+    "hub.db",
+    "hub.db-wal",
+    "hub.db-shm",
+    "agents.json",
 }
+
+BLOCKED_EXTS = {".pem", ".key", ".p12", ".pfx"}
 
 SKIP_DIR_NAMES = {
     ".git",
@@ -98,7 +107,8 @@ TEXT_EXTS = {
     ".h",
 }
 
-MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # Legacy constant kept for compatibility
+MIN_FREE_BYTES_AFTER_UPLOAD = 5 * 1024 * 1024 * 1024  # 5 GiB safety floor
 MAX_TEXT_PREVIEW_BYTES = 300 * 1024  # 300 KB
 
 
@@ -151,8 +161,18 @@ def normalize_requested_path(raw_path: str) -> str:
 
 
 def _resolved_roots(roots: dict[str, Path] | None = None) -> dict[str, Path]:
-    src = roots or DEFAULT_ALLOWED_ROOTS
+    src = DEFAULT_ALLOWED_ROOTS if roots is None else roots
     return {k: Path(v).expanduser().resolve() for k, v in src.items()}
+
+
+def _is_blocked_path(resolved: Path) -> bool:
+    for part in resolved.parts:
+        low = part.lower()
+        if low in BLOCKED_NAMES or low.startswith(".env."):
+            return True
+    if resolved.suffix.lower() in BLOCKED_EXTS:
+        return True
+    return False
 
 
 def resolve_safe_path(
@@ -172,10 +192,8 @@ def resolve_safe_path(
     except OSError as exc:
         raise ValueError(f"유효하지 않은 경로입니다: {exc}") from exc
 
-    for part in resolved.parts:
-        low = part.lower()
-        if low in BLOCKED_NAMES or low.startswith(".env."):
-            raise PermissionError("보안상 접근이 제한된 파일입니다.")
+    if _is_blocked_path(resolved):
+        raise PermissionError("보안상 접근이 제한된 파일입니다.")
 
     allowed = _resolved_roots(roots)
     if not any(resolved == root or root in resolved.parents for root in allowed.values()):
@@ -242,6 +260,8 @@ def list_directory(
                     continue
                 try:
                     entry_path = Path(entry.path).resolve()
+                    if _is_blocked_path(entry_path):
+                        continue
                     if not any(entry_path == r or r in entry_path.parents for r in allowed.values()):
                         continue
                     st = entry.stat()
@@ -355,36 +375,40 @@ def _sanitize_filename(filename: str) -> str:
     return cleaned
 
 
-def save_uploaded_file(
+def has_upload_headroom(directory: Path, incoming_bytes: int = 0) -> bool:
+    """Return True if at least MIN_FREE_BYTES_AFTER_UPLOAD remains free after upload."""
+    target = directory.expanduser()
+    while not target.exists() and target != target.parent:
+        target = target.parent
+    return shutil.disk_usage(target).free - max(incoming_bytes, 0) >= MIN_FREE_BYTES_AFTER_UPLOAD
+
+
+def open_upload_target(
     filename: str,
-    data: bytes,
     *,
     uploads_dir: Path | None = None,
-    max_bytes: int = MAX_UPLOAD_BYTES,
     now: dt.datetime | None = None,
-) -> dict[str, Any]:
-    """Save raw uploaded bytes safely into `uploads/YYYY-MM-DD/HHMMSS_<name>`."""
-    if not data:
-        raise ValueError("빈 파일은 업로드할 수 없습니다.")
-    if len(data) > max_bytes:
-        raise ValueError(f"파일 크기가 최대 한도({max_bytes // (1024 * 1024)}MB)를 초과했습니다.")
-
+):
+    """Exclusively open `uploads/YYYY-MM-DD/HHMMSS_<name>` and return `(path, writable_file)`."""
     ts_now = now or dt.datetime.now(KST)
     day_dir = (uploads_dir or DEFAULT_ALLOWED_ROOTS["uploads"]).expanduser() / ts_now.strftime("%Y-%m-%d")
     day_dir.mkdir(parents=True, exist_ok=True)
 
     safe_name = _sanitize_filename(filename)
     prefix = ts_now.strftime("%H%M%S")
-    candidate = day_dir / f"{prefix}_{safe_name}"
-    idx = 1
-    while candidate.exists():
-        stem = Path(safe_name).stem
-        ext = Path(safe_name).suffix
-        candidate = day_dir / f"{prefix}_{stem}_{idx}{ext}"
-        idx += 1
+    stem, ext = Path(safe_name).stem, Path(safe_name).suffix
+    idx = 0
+    while True:
+        candidate = day_dir / (f"{prefix}_{safe_name}" if idx == 0 else f"{prefix}_{stem}_{idx}{ext}")
+        try:
+            return candidate, open(candidate, "xb")
+        except FileExistsError:
+            idx += 1
 
-    candidate.write_bytes(data)
-    resolved = candidate.resolve()
+
+def describe_uploaded_file(path: Path) -> dict[str, Any]:
+    """Return upload response metadata for a written file."""
+    resolved = path.resolve()
     st = resolved.stat()
     kind, mime = classify_file(resolved)
     return {
@@ -397,3 +421,23 @@ def save_uploaded_file(
         "mime": mime,
         "raw_url": _make_raw_url(resolved),
     }
+
+
+def save_uploaded_file(
+    filename: str,
+    data: bytes,
+    *,
+    uploads_dir: Path | None = None,
+    max_bytes: int | None = None,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Save raw uploaded bytes safely into `uploads/YYYY-MM-DD/HHMMSS_<name>` (max_bytes=None means unlimited)."""
+    if not data:
+        raise ValueError("빈 파일은 업로드할 수 없습니다.")
+    if max_bytes is not None and len(data) > max_bytes:
+        raise ValueError(f"파일 크기가 최대 한도({max_bytes // (1024 * 1024)}MB)를 초과했습니다.")
+
+    path, fh = open_upload_target(filename, uploads_dir=uploads_dir, now=now)
+    with fh:
+        fh.write(data)
+    return describe_uploaded_file(path)

@@ -446,8 +446,9 @@ class PickleDriver:
 
         return {"ok": True, "room_id": room_id, "character_name": char_name}
 
-    async def health_check(self, agent_id: str) -> dict[str, Any]:
-        clean = _validate_agent_id(agent_id)
+    async def health_check(self, agent_id: str | dict[str, Any]) -> dict[str, Any]:
+        raw_id = str(agent_id.get("id") or "") if isinstance(agent_id, dict) else agent_id
+        clean = _validate_agent_id(raw_id)
         if not self.has_session(clean):
             return {
                 "ok": False,
@@ -652,7 +653,7 @@ class PickleDriver:
                                     continue
                                 mid = str(ev_data.get("id") or "")
                                 txt = strip_pickle_bubbles(str(ev_data.get("text") or ""))
-                                txt = rewrite_pickle_inline_images(agent_id, txt, ev_data.get("inline_images"))
+                                txt = rewrite_pickle_inline_images(aid, txt, ev_data.get("inline_images"))
                                 dedupe_key = mid or f"seq:{seq}"
                                 if txt and dedupe_key not in seen_ids:
                                     seen_ids.add(dedupe_key)

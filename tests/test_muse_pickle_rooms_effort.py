@@ -215,3 +215,128 @@ def test_pickle_inline_images_and_attachment_proxy(tmp_path: Path, monkeypatch) 
         r = client.get("/api/pickle/sample-bot/attachment?path=attachments/2026-12-09/hero.png&thumb=1")
         assert r.status_code == 200
         assert r.headers["content-type"].startswith("image/jpeg")
+
+
+def test_audit_fixes_critical_security_medium_regressions(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    import pytest
+    from backend import file_service as fs_mod
+    from backend.config_store import ConfigStore
+    from backend.group_room import build_room_turn_prompt, normalize_room_members
+    from backend.pickle_driver import PickleDriver
+
+    root = Path(__file__).resolve().parents[1]
+    app_js = (root / "frontend" / "app.js").read_text("utf-8")
+
+    # C-1, C-4, C-5, H-3 JS invariants
+    sync_comp_start = app_js.index("function syncComposerTargetBar()")
+    sync_comp_end = app_js.index("\nfunction isHerdrPaneBusy(")
+    sync_comp_body = app_js[sync_comp_start:sync_comp_end]
+    assert "avatar." not in sync_comp_body
+    assert "syncComposerTargetBar();" not in sync_comp_body
+
+    sync_hdr_start = app_js.index("function syncStageHeader()")
+    sync_hdr_end = app_js.index("\nfunction renderWelcomeStage(")
+    assert 'if (cur.kind === "room")' in app_js[sync_hdr_start:sync_hdr_end]
+    assert 'if (parsed.kind === "room")' in app_js
+    assert app_js.count('type === "agents_updated"') == 1
+    assert "safeCssColor(" in app_js
+
+    # C-2: no undefined agent_id in PickleDriver.send_prompt
+    pickle_src = (root / "backend" / "pickle_driver.py").read_text("utf-8")
+    assert "rewrite_pickle_inline_images(agent_id, txt" not in pickle_src
+    assert "rewrite_pickle_inline_images(aid, txt" in pickle_src
+
+    # C-3: health_check accepts dict & str, and /api/agents/{id}/health returns 200 (not 500)
+    drv = PickleDriver(sessions_dir=tmp_path / "sessions", bin_dir=tmp_path / "bin")
+    res_dict = asyncio.run(drv.health_check({"id": "sample-bot"}))
+    assert res_dict["auth_required"] is True
+
+    # H-3: color sanitization in ConfigStore & group_room
+    store = ConfigStore(tmp_path / "agents.json")
+    saved_ag = store.upsert_agent(
+        {"id": "colorbot", "name": "ColorBot", "driver": "git_poll", "color": '" onclick="alert(1)'}
+    )
+    assert saved_ag["color"] == "#6366f1"
+    members = normalize_room_members([{"key": "agent:colorbot", "label": "Color", "color": "javascript:x"}])
+    assert members[0]["color"] == "#6366f1"
+
+    # M-1: latest group room message retained when prior messages exceed 4,500 chars
+    long_old = "가" * 4500
+    prompt = build_room_turn_prompt(
+        {"name": "토론방", "topic": "테스트"},
+        {"key": "agent:bot1", "label": "봇1", "alias": "봇1"},
+        [
+            {"sender": "user", "status": "done", "content": f"OLD_MARKER {long_old}"},
+            {"sender": "user", "status": "done", "content": "LATEST_MARKER 반드시 반영"},
+        ],
+    )
+    assert "LATEST_MARKER" in prompt
+    assert "OLD_MARKER" not in prompt
+
+    # M-4: IPv4-mapped IPv6 allowed for private/loopback, blocked for public IP
+    assert server_mod.is_allowed_ip("::ffff:127.0.0.1") is True
+    assert server_mod.is_allowed_ip("::ffff:192.168.1.5") is True
+    assert server_mod.is_allowed_ip("::ffff:8.8.8.8") is False
+
+    # H-1, H-2, H-4, C-3 endpoints & blocked files
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    html_file = proj / "xss.html"
+    html_file.write_text("<script>alert(1)</script>", encoding="utf-8")
+    svg_file = proj / "icon.svg"
+    svg_file.write_text("<svg onload='alert(1)'></svg>", encoding="utf-8")
+    key_file = proj / "server.pem"
+    key_file.write_text("SECRET", encoding="utf-8")
+    db_file = proj / "hub.db"
+    db_file.write_text("SECRET", encoding="utf-8")
+    (proj / "pickle_sessions").mkdir()
+    psess = proj / "pickle_sessions" / "cherry.json"
+    psess.write_text("{}", encoding="utf-8")
+
+    with pytest.raises(PermissionError):
+        fs_mod.resolve_safe_path(str(key_file), roots={"project": proj})
+    with pytest.raises(PermissionError):
+        fs_mod.resolve_safe_path(str(db_file), roots={"project": proj})
+    with pytest.raises(PermissionError):
+        fs_mod.resolve_safe_path(str(psess), roots={"project": proj})
+    with pytest.raises(PermissionError):
+        fs_mod.resolve_safe_path(str(html_file), roots={})
+
+    listed_names = {item["name"] for item in fs_mod.list_directory(str(proj), roots={"project": proj})["items"]}
+    assert "server.pem" not in listed_names
+    assert "hub.db" not in listed_names
+    assert "pickle_sessions" not in listed_names
+
+    app = server_mod.create_app(base_dir=tmp_path, file_roots={"project": proj, "uploads": tmp_path / "uploads"}, enable_watcher=False)
+    monkeypatch.setattr(server_mod, "list_herdr_agents", lambda **_kw: [])
+    app.state.runtime.store.upsert_agent({"id": "sample-bot", "name": "Sample", "driver": "pickle_sse"})
+
+    with TestClient(app) as client:
+        r_health = client.post("/api/agents/sample-bot/health")
+        assert r_health.status_code == 200
+        assert r_health.json()["auth_required"] is True
+
+        r_html = client.get("/api/files/raw", params={"path": str(html_file)})
+        assert r_html.status_code == 200
+        assert "attachment" in r_html.headers.get("content-disposition", "")
+        assert "sandbox" in r_html.headers.get("content-security-policy", "")
+
+        r_svg = client.get("/api/files/raw", params={"path": str(svg_file)})
+        assert r_svg.status_code == 200
+        assert "inline" in r_svg.headers.get("content-disposition", "")
+        assert "sandbox" in r_svg.headers.get("content-security-policy", "")
+
+        # Streaming unlimited uploads (>25MB allowed; only blocked with 507 when free disk drops below safety floor)
+        monkeypatch.setattr(server_mod, "has_upload_headroom", lambda *_a, **_k: True)
+        r_big = client.post("/api/files/upload?filename=big.bin", content=b"x" * (fs_mod.MAX_UPLOAD_BYTES + 1024))
+        assert r_big.status_code == 200
+        assert r_big.json()["file"]["size"] == fs_mod.MAX_UPLOAD_BYTES + 1024
+
+        monkeypatch.setattr(server_mod, "has_upload_headroom", lambda *_a, **_k: False)
+        r_low = client.post("/api/files/upload?filename=nospace.bin", content=b"x")
+        assert r_low.status_code == 507
+        assert not list((tmp_path / "uploads").rglob("*nospace*"))
+
+    # L-1: misplaced batch file removed
+    assert not (root / "powershell -NoProfile -ExecutionPol.bat").exists()

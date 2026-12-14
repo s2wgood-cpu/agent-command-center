@@ -7,6 +7,8 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -23,12 +25,22 @@ class HubStorage:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=15, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         return conn
 
+    @contextmanager
+    def _session(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    yield conn
+            finally:
+                conn.close()
+
     def _init_db(self) -> None:
-        with self._lock, self._connect() as conn:
+        with self._session() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS messages (
@@ -90,7 +102,7 @@ class HubStorage:
     ) -> dict[str, Any]:
         now = time.time()
         meta_str = json.dumps(meta or {}, ensure_ascii=False)
-        with self._lock, self._connect() as conn:
+        with self._session() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO messages (channel_id, sender, target_agent, mode, content, status, meta_json, created_at)
@@ -119,7 +131,7 @@ class HubStorage:
         status: str | None = None,
         meta: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
-        with self._lock, self._connect() as conn:
+        with self._session() as conn:
             row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
             if not row:
                 return None
@@ -136,7 +148,7 @@ class HubStorage:
         return self._row_to_message(updated)
 
     def list_messages(self, channel_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with self._session() as conn:
             if channel_id and channel_id != "all":
                 rows = conn.execute(
                     "SELECT * FROM messages WHERE channel_id = ? ORDER BY id DESC LIMIT ?",
@@ -153,7 +165,7 @@ class HubStorage:
         if not rel_path:
             return False
         needle = f'"rel_path": "{rel_path}"'
-        with self._lock, self._connect() as conn:
+        with self._session() as conn:
             row = conn.execute(
                 "SELECT 1 FROM messages WHERE meta_json LIKE ? LIMIT 1",
                 (f"%{needle}%",),
@@ -161,7 +173,7 @@ class HubStorage:
         return row is not None
 
     def fail_stale_streaming_messages(self) -> int:
-        with self._lock, self._connect() as conn:
+        with self._session() as conn:
             cur = conn.execute(
                 """
                 UPDATE messages
@@ -182,7 +194,7 @@ class HubStorage:
             return cur.rowcount
 
     def list_active_herdr_channels(self) -> list[str]:
-        with self._lock, self._connect() as conn:
+        with self._session() as conn:
             rows = conn.execute(
                 "SELECT DISTINCT channel_id FROM messages WHERE channel_id LIKE 'herdr:%'"
             ).fetchall()
@@ -194,7 +206,7 @@ class HubStorage:
         *,
         sender: str | None = None,
     ) -> dict[str, Any] | None:
-        with self._lock, self._connect() as conn:
+        with self._session() as conn:
             if sender is not None:
                 row = conn.execute(
                     "SELECT * FROM messages WHERE channel_id = ? AND sender = ? ORDER BY id DESC LIMIT 1",
@@ -213,7 +225,7 @@ class HubStorage:
         conversation_id: str,
         step_index: int,
     ) -> bool:
-        with self._lock, self._connect() as conn:
+        with self._session() as conn:
             rows = conn.execute(
                 "SELECT meta_json FROM messages WHERE channel_id = ? ORDER BY id DESC LIMIT 50",
                 (channel_id,),
@@ -234,7 +246,7 @@ class HubStorage:
     ) -> int:
         if not channel_id or not conversation_id:
             return -1
-        with self._lock, self._connect() as conn:
+        with self._session() as conn:
             rows = conn.execute(
                 "SELECT meta_json FROM messages WHERE channel_id = ? ORDER BY id DESC LIMIT 100",
                 (channel_id,),
@@ -274,7 +286,7 @@ class HubStorage:
         duration_ms: int = 0,
     ) -> dict[str, Any]:
         now = time.time()
-        with self._lock, self._connect() as conn:
+        with self._session() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO wake_logs (agent_id, trigger_source, file_path, status, detail, duration_ms, created_at)
@@ -295,7 +307,7 @@ class HubStorage:
         }
 
     def list_wake_logs(self, limit: int = 50) -> list[dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with self._session() as conn:
             rows = conn.execute(
                 "SELECT * FROM wake_logs ORDER BY id DESC LIMIT ?",
                 (limit,),
@@ -303,13 +315,13 @@ class HubStorage:
         return [dict(r) for r in rows]
 
     def get_seen_inbox(self) -> dict[str, dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with self._session() as conn:
             rows = conn.execute("SELECT file_key, state, sha, seen_at FROM seen_inbox").fetchall()
         return {r["file_key"]: dict(r) for r in rows}
 
     def mark_inbox_seen(self, file_key: str, state: str, sha: str = "") -> None:
         now = time.time()
-        with self._lock, self._connect() as conn:
+        with self._session() as conn:
             conn.execute(
                 """
                 INSERT INTO seen_inbox (file_key, state, sha, seen_at)
@@ -342,14 +354,14 @@ class HubStorage:
         }
 
     def list_group_rooms(self) -> list[dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with self._session() as conn:
             rows = conn.execute(
                 "SELECT * FROM group_rooms ORDER BY updated_at DESC, created_at DESC"
             ).fetchall()
         return [self._row_to_group_room(r) for r in rows]
 
     def get_group_room(self, room_id: str) -> dict[str, Any] | None:
-        with self._lock, self._connect() as conn:
+        with self._session() as conn:
             row = conn.execute("SELECT * FROM group_rooms WHERE id = ?", (room_id,)).fetchone()
         return self._row_to_group_room(row) if row else None
 
@@ -370,7 +382,7 @@ class HubStorage:
         now = time.time()
         room_id = f"r-{uuid.uuid4().hex[:8]}"
         members_json = json.dumps(list(members or []), ensure_ascii=False)
-        with self._lock, self._connect() as conn:
+        with self._session() as conn:
             conn.execute(
                 """
                 INSERT INTO group_rooms (id, name, topic, mode, max_rounds, members_json, created_at, updated_at)
@@ -403,7 +415,7 @@ class HubStorage:
         new_rounds = max(1, min(3, int(max_rounds))) if max_rounds is not None else existing["max_rounds"]
         new_members = list(members) if members is not None else existing["members"]
         now = time.time()
-        with self._lock, self._connect() as conn:
+        with self._session() as conn:
             conn.execute(
                 """
                 UPDATE group_rooms
@@ -416,12 +428,12 @@ class HubStorage:
         return self._row_to_group_room(row) if row else None
 
     def delete_group_room(self, room_id: str) -> bool:
-        with self._lock, self._connect() as conn:
+        with self._session() as conn:
             cur = conn.execute("DELETE FROM group_rooms WHERE id = ?", (room_id,))
             conn.execute("DELETE FROM messages WHERE channel_id = ?", (f"room:{room_id}",))
             return cur.rowcount > 0
 
     def clear_group_room_messages(self, room_id: str) -> int:
-        with self._lock, self._connect() as conn:
+        with self._session() as conn:
             cur = conn.execute("DELETE FROM messages WHERE channel_id = ?", (f"room:{room_id}",))
             return int(cur.rowcount or 0)
