@@ -283,7 +283,13 @@ async function api(url, opts = {}) {
 
 function fmtTime(ts) {
   if (!ts) return "";
-  return new Date(ts * 1000).toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit" });
+  const d = new Date(ts * 1000);
+  if (Number.isNaN(d.getTime())) return "";
+  const yy = String(d.getFullYear()).slice(-2);
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const timeStr = d.toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit" });
+  return `${yy}${mm}${dd} ${timeStr}`;
 }
 
 function escapeHtml(str) {
