@@ -289,7 +289,7 @@ function fmtTime(ts) {
   const mm = String(d.getMonth() + 1).padStart(2, "0");
   const dd = String(d.getDate()).padStart(2, "0");
   const timeStr = d.toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit" });
-  return `${yy}${mm}${dd} ${timeStr}`;
+  return `${yy}년 ${mm}월 ${dd}일 ${timeStr}`;
 }
 
 function escapeHtml(str) {
