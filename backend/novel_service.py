@@ -8,10 +8,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-CHAPTER_FILE_RE = re.compile(r"^(\d+)화_(.+)\.md$")
-SNAPSHOT_HEADER_RE = re.compile(r"^##\s+현재\s+.+상태\s+스냅샷(?:\s*\(([^)]+)\))?")
+CHAPTER_FILE_RE = re.compile(r"^(?:제)?(\d+)화_(.+)\.md$")
+CHAPTERS_DIR_RE = re.compile(r"^chapters_v(\d+)$")
+SNAPSHOT_HEADER_RE = re.compile(r"^##\s+(?:\d+\.\s*)?현재\s+.+?상태\s+스냅샷(?:[^\(]*\(([^)]+)\))?")
 SNAPSHOT_ITEM_RE = re.compile(r"^-\s+\*\*(.+?)\*\*:\s*(.+)$")
 TITLE_RE = re.compile(r"^#\s+《([^》]+)》")
+TITLE_VERSION_RE = re.compile(r"\((v\d+(?:\.\d+)?)\)")
 WORKLOG_ENTRY_RE = re.compile(r"^###\s+(\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?)\s*-\s*(.+)$")
 WORKLOG_CHANGE_RE = re.compile(r"^-\s*변경:\s*(.+)$")
 
@@ -31,32 +33,74 @@ def _strip_md_emphasis(text: str) -> str:
     return re.sub(r"\*\*(.+?)\*\*", r"\1", text).strip()
 
 
-def _parse_summary_log(log_path: Path) -> tuple[str, str, dict[str, str]]:
-    """Extract novel title, snapshot label, and key state items from story_summary_log_v4.md."""
+def _resolve_chapters_dir(root: Path) -> tuple[Path, int | None]:
+    """Select the highest-version chapters_vN directory, falling back to chapters/ or root."""
+    versioned: list[tuple[int, Path]] = []
+    for entry in root.iterdir():
+        if not entry.is_dir():
+            continue
+        m = CHAPTERS_DIR_RE.match(entry.name)
+        if m:
+            versioned.append((int(m.group(1)), entry))
+    if versioned:
+        versioned.sort(key=lambda item: item[0], reverse=True)
+        ver_num, best_dir = versioned[0]
+        return best_dir, ver_num
+    legacy_dir = root / "chapters"
+    if legacy_dir.is_dir():
+        return legacy_dir, None
+    return root, None
+
+
+def _resolve_summary_log(root: Path, chapters_dir: Path, ver_num: int | None) -> Path:
+    """Resolve the active story_summary_log markdown file."""
+    candidates: list[Path] = []
+    if ver_num is not None:
+        candidates.extend([
+            chapters_dir / f"story_summary_log_v{ver_num}.md",
+            root / f"story_summary_log_v{ver_num}.md",
+        ])
+    candidates.extend([
+        chapters_dir / "story_summary_log.md",
+        root / "story_summary_log.md",
+    ])
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return candidates[0]
+
+
+def _parse_summary_log(log_path: Path) -> tuple[str, str, str, dict[str, str]]:
+    """Extract novel title, version, snapshot label, and key state items from story_summary_log."""
     if not log_path.exists():
-        return "낮은 바다의 궁수 (가제)", "", {}
+        return "낮은 바다의 궁수 (가제)", "", "", {}
 
     try:
         lines = log_path.read_text(encoding="utf-8").splitlines()
     except Exception:
-        return "낮은 바다의 궁수 (가제)", "", {}
+        return "낮은 바다의 궁수 (가제)", "", "", {}
 
     title = "낮은 바다의 궁수 (가제)"
+    title_version = ""
     snapshot_label = ""
     snapshot: dict[str, str] = {}
     in_snapshot = False
 
     for raw_line in lines:
         line = raw_line.strip()
-        if not title or title == "낮은 바다의 궁수 (가제)":
+        if line.startswith("# "):
             m_title = TITLE_RE.match(line)
-            if m_title:
+            if m_title and title == "낮은 바다의 궁수 (가제)":
                 title = m_title.group(1).strip()
+            if not title_version:
+                m_ver = TITLE_VERSION_RE.search(line)
+                if m_ver:
+                    title_version = m_ver.group(1).strip()
 
         m_hdr = SNAPSHOT_HEADER_RE.match(line)
         if m_hdr:
             in_snapshot = True
-            snapshot_label = (m_hdr.group(1) or "").strip()
+            snapshot_label = (m_hdr.group(1) or "").replace("`", "").strip()
             continue
 
         if in_snapshot:
@@ -68,7 +112,10 @@ def _parse_summary_log(log_path: Path) -> tuple[str, str, dict[str, str]]:
                 val = _strip_md_emphasis(m_item.group(2))
                 snapshot[key] = val
 
-    return title, snapshot_label, snapshot
+    if "위치" not in snapshot and "현재 위치" in snapshot:
+        snapshot["위치"] = snapshot["현재 위치"]
+
+    return title, title_version, snapshot_label, snapshot
 
 
 def _resolve_novel_worklog_path(worklog_path: Path | str | None = None) -> Path | None:
@@ -101,6 +148,8 @@ def _parse_worklog_ts(dt_raw: str) -> float:
 
 def _load_recent_updates(
     root: Path,
+    chapters_dir: Path | None = None,
+    ver_num: int | None = None,
     worklog_path: Path | str | None = None,
     limit: int = 4,
 ) -> list[dict[str, str]]:
@@ -154,14 +203,17 @@ def _load_recent_updates(
 
     newest_worklog_ts = max((ts for ts, _ in updates), default=0.0)
 
-    # Also check recently modified setting/plan markdown files in chapters_v4 and novel root
+    # Also check recently modified setting/plan markdown files in the active chapters dir and novel root
+    ver_suffix = f"_v{ver_num}" if ver_num is not None else ""
     setting_names = [
-        ("story_plan_bible_v4.md", "설정 바이블"),
-        ("character_relationships_v4.md", "인물 관계·설정표"),
-        ("story_plan_v4.md", "집필 기획안"),
-        ("story_summary_log_v4.md", "회차 요약 로그"),
+        (f"story_plan_bible{ver_suffix}.md", "설정 바이블"),
+        (f"character_relationships{ver_suffix}.md", "인물 관계·설정표"),
+        (f"story_plan{ver_suffix}.md", "집필 기획안"),
+        (f"story_summary_log{ver_suffix}.md", "회차 요약 로그"),
+        (f"writing_rules{ver_suffix}.md", "집필 규칙"),
     ]
-    search_dirs = [root / "chapters_v4", root]
+    active_dir = chapters_dir or (root / f"chapters{ver_suffix}" if ver_suffix else root)
+    search_dirs = [active_dir, root] if active_dir != root else [root]
     local_items: list[tuple[float, dict[str, str]]] = []
     for fname, label in setting_names:
         best_mtime = 0.0
@@ -210,9 +262,7 @@ def load_novel_status(
             "error": "소설 프로젝트 폴더를 찾을 수 없습니다.",
         }
 
-    chapters_dir = root / "chapters_v4"
-    if not chapters_dir.exists():
-        chapters_dir = root
+    chapters_dir, ver_num = _resolve_chapters_dir(root)
 
     chapters: list[dict[str, Any]] = []
     for path in chapters_dir.iterdir():
@@ -247,15 +297,22 @@ def load_novel_status(
     recent = list(reversed(chapters[-5:]))
     total_chars = sum(c["char_count"] for c in chapters)
 
-    novel_title, snapshot_label, snapshot = _parse_summary_log(chapters_dir / "story_summary_log_v4.md")
+    summary_log_path = _resolve_summary_log(root, chapters_dir, ver_num)
+    novel_title, title_version, snapshot_label, snapshot = _parse_summary_log(summary_log_path)
+    version = title_version or (f"v{ver_num}" if ver_num is not None else "v1")
     latest_mtime = max((c["updated_at"] for c in chapters if c["updated_at"]), default="")
-    recent_updates = _load_recent_updates(root, worklog_path=worklog_path)
+    recent_updates = _load_recent_updates(
+        root,
+        chapters_dir=chapters_dir,
+        ver_num=ver_num,
+        worklog_path=worklog_path,
+    )
 
     return {
         "ok": True,
         "available": True,
         "title": novel_title,
-        "version": "v4",
+        "version": version,
         "project_dir": str(root),
         "chapter_count": len(chapters),
         "total_chars": total_chars,
