@@ -2408,13 +2408,21 @@ function mergeHerdrWithHistory(dbMsgs, histMsgs) {
   if (!histMsgs?.length) return dbMsgs;
   if (!dbMsgs?.length) return histMsgs;
 
+  const convIdOf = (msg) => String(msg?.meta?.conversation_id || "").trim();
+  const stepKeyOf = (msg) => {
+    const st = msg?.meta?.step_index;
+    if (!Number.isInteger(st) || st < 0) return "";
+    const conv = convIdOf(msg);
+    return conv ? `${conv}:${st}` : "";
+  };
+
   const seenSteps = new Set();
-  const seenText = new Set();
+  const seenTextByConv = new Map();
   const histTimeByStep = new Map();
   for (const h of histMsgs) {
-    const st = h.meta?.step_index;
-    if (Number.isInteger(st) && st >= 0 && Number(h.created_at || 0) > 0) {
-      histTimeByStep.set(st, Number(h.created_at));
+    const sk = stepKeyOf(h);
+    if (sk && Number(h.created_at || 0) > 0) {
+      histTimeByStep.set(sk, Number(h.created_at));
     }
   }
   const dedupeKey = (msg) => {
@@ -2430,23 +2438,32 @@ function mergeHerdrWithHistory(dbMsgs, histMsgs) {
     return `${prefix}:${norm}`;
   };
   for (const m of dbMsgs) {
-    if (Number.isInteger(m.meta?.step_index) && m.meta.step_index >= 0) {
-      seenSteps.add(m.meta.step_index);
+    const sk = stepKeyOf(m);
+    if (sk) seenSteps.add(sk);
+    const dk = dedupeKey(m);
+    let convs = seenTextByConv.get(dk);
+    if (!convs) {
+      convs = new Set();
+      seenTextByConv.set(dk, convs);
     }
-    seenText.add(dedupeKey(m));
+    convs.add(convIdOf(m));
   }
   const extraHist = histMsgs.filter((h) => {
-    const st = h.meta?.step_index;
-    if (Number.isInteger(st) && seenSteps.has(st)) return false;
-    if (seenText.has(dedupeKey(h))) return false;
+    const sk = stepKeyOf(h);
+    if (sk && seenSteps.has(sk)) return false;
+    const convs = seenTextByConv.get(dedupeKey(h));
+    if (convs) {
+      const hConv = convIdOf(h);
+      if (!hConv || convs.has("") || convs.has(hConv)) return false;
+    }
     return true;
   });
   const effectiveTs = (m) => {
     let ts = Number(m.created_at || 0);
     if (m.sender !== "user" && m.status !== "streaming") {
-      const st = m.meta?.step_index;
-      if (Number.isInteger(st) && histTimeByStep.has(st)) {
-        ts = Math.max(ts, histTimeByStep.get(st));
+      const sk = stepKeyOf(m);
+      if (sk && histTimeByStep.has(sk)) {
+        ts = Math.max(ts, histTimeByStep.get(sk));
       } else if (Number(m.meta?.duration_ms || 0) > 0 && ts > 0) {
         ts += Number(m.meta.duration_ms) / 1000;
       }
