@@ -6326,24 +6326,29 @@ function renderFlowMusicCard() {
 }
 
 function switchMainView(view) {
-  const next = view === "cockpit" ? "cockpit" : "hub";
+  const next = view === "cockpit" ? "cockpit" : view === "memory" ? "memory" : "hub";
   state.activeView = next;
   const mainLayout = $(".main-layout");
   const cockpitView = $("#cockpit-view");
+  const memoryView = $("#memory-view");
   const navHub = $("#btn-nav-hub");
   const navCockpit = $("#btn-nav-cockpit");
+  const navMemory = $("#btn-nav-memory");
 
   if (mainLayout) mainLayout.hidden = next !== "hub";
   if (cockpitView) cockpitView.hidden = next !== "cockpit";
-  if (navHub) {
-    navHub.classList.toggle("is-active", next === "hub");
-    if (next === "hub") navHub.setAttribute("aria-current", "page");
-    else navHub.removeAttribute("aria-current");
-  }
-  if (navCockpit) {
-    navCockpit.classList.toggle("is-active", next === "cockpit");
-    if (next === "cockpit") navCockpit.setAttribute("aria-current", "page");
-    else navCockpit.removeAttribute("aria-current");
+  if (memoryView) memoryView.hidden = next !== "memory";
+
+  const navButtons = [
+    [navHub, "hub"],
+    [navCockpit, "cockpit"],
+    [navMemory, "memory"],
+  ];
+  for (const [btn, key] of navButtons) {
+    if (!btn) continue;
+    btn.classList.toggle("is-active", next === key);
+    if (next === key) btn.setAttribute("aria-current", "page");
+    else btn.removeAttribute("aria-current");
   }
 
   if (next === "cockpit") {
@@ -6351,6 +6356,13 @@ function switchMainView(view) {
     syncWorkspaceLayout();
     renderCockpitView();
     loadCockpitState();
+  } else if (next === "memory") {
+    closeMobileSidebar();
+    syncWorkspaceLayout();
+    const frame = $("#memory-iframe");
+    if (frame && !frame.getAttribute("src")) {
+      frame.setAttribute("src", "/memory/");
+    }
   } else {
     syncWorkspaceLayout();
     renderSidebar();
@@ -6360,6 +6372,7 @@ function switchMainView(view) {
 
 $("#btn-nav-hub")?.addEventListener("click", () => switchMainView("hub"));
 $("#btn-nav-cockpit")?.addEventListener("click", () => switchMainView("cockpit"));
+$("#btn-nav-memory")?.addEventListener("click", () => switchMainView("memory"));
 $("#btn-mobile-sidebar")?.addEventListener("click", () => {
   if (state.activeView !== "hub") switchMainView("hub");
 });

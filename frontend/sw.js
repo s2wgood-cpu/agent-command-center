@@ -1,4 +1,4 @@
-const CACHE_NAME = "acc-shell-20261223-01";
+const CACHE_NAME = "acc-shell-20261224-01";
 
 self.addEventListener("install", (event) => {
   event.waitUntil(self.skipWaiting());
@@ -17,7 +17,7 @@ self.addEventListener("fetch", (event) => {
   if (req.method !== "GET") return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
-  if (url.pathname.startsWith("/api/") || url.pathname === "/ws") return;
+  if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/memory/api/") || url.pathname === "/ws") return;
 
   // Network-first for shell/assets so live updates arrive immediately while keeping installability.
   event.respondWith(

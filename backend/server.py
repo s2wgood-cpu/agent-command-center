@@ -18,7 +18,7 @@ from typing import Any
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .agy_runner import (
@@ -67,6 +67,7 @@ from .cockpit_service import (
     save_agy_quota_cache,
 )
 from .flow_music_service import load_flow_music_status
+from .memory_service import ReadOnlyMemoryService
 from .novel_service import load_novel_status
 from .config_store import ConfigStore
 from .file_service import (
@@ -2055,6 +2056,145 @@ def create_app(
     @app.get("/api/flow-music/status")
     async def api_flow_music_status():
         return await asyncio.to_thread(load_flow_music_status)
+
+    memory_db_path = (db_path.parent if db_path else (root / "data")) / "md_rag_index.db"
+    memory_service = ReadOnlyMemoryService(db_path=memory_db_path)
+
+    def _memory_error_response(exc: Exception) -> JSONResponse:
+        if isinstance(exc, PermissionError):
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=403)
+        if isinstance(exc, FileNotFoundError):
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
+        if isinstance(exc, ValueError):
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        log.warning("Memory service error: %s", exc)
+        return JSONResponse({"ok": False, "error": "Internal server error"}, status_code=500)
+
+    @app.get("/memory")
+    async def memory_redirect():
+        return RedirectResponse(url="/memory/", status_code=307)
+
+    @app.get("/memory/")
+    @app.get("/memory/index.html")
+    async def memory_index():
+        idx = memory_service.resolve_asset("index.html")
+        if idx is None:
+            raise HTTPException(status_code=404, detail="Memory UI missing")
+        return FileResponse(
+            str(idx),
+            media_type="text/html; charset=utf-8",
+            headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @app.get("/memory/assets/{asset_name}")
+    async def memory_asset(asset_name: str):
+        asset_file = memory_service.resolve_asset(asset_name)
+        if asset_file is None:
+            raise HTTPException(status_code=404, detail="Asset not found")
+        media_types = {
+            ".html": "text/html; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".js": "application/javascript; charset=utf-8",
+            ".svg": "image/svg+xml",
+            ".ico": "image/x-icon",
+        }
+        return FileResponse(
+            str(asset_file),
+            media_type=media_types.get(asset_file.suffix.lower(), "application/octet-stream"),
+            headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @app.get("/memory/api/overview")
+    async def memory_api_overview():
+        try:
+            return await asyncio.to_thread(memory_service.get_overview)
+        except Exception as exc:
+            return _memory_error_response(exc)
+
+    @app.get("/memory/api/graph")
+    async def memory_api_graph(
+        include_archive: bool = Query(True),
+        semantic_bridges: bool = Query(True),
+        bridge_min_sim: float = Query(0.78, ge=0.0, le=1.0),
+    ):
+        try:
+            return await asyncio.to_thread(
+                memory_service.get_graph,
+                include_archive=include_archive,
+                semantic_bridges=semantic_bridges,
+                bridge_min_sim=bridge_min_sim,
+            )
+        except Exception as exc:
+            return _memory_error_response(exc)
+
+    @app.get("/memory/api/search")
+    async def memory_api_search(
+        q: str = Query(""),
+        limit: int = Query(12, ge=1, le=100),
+        chunks: bool = Query(True),
+        semantic: str = Query(""),
+        active_only: bool = Query(False),
+        category: str = Query(""),
+        category_only: bool = Query(False),
+        folder: str = Query(""),
+    ):
+        sem_opt: bool | None = None
+        low_sem = semantic.strip().lower()
+        if low_sem in {"1", "true", "yes", "on"}:
+            sem_opt = True
+        elif low_sem in {"0", "false", "no", "off"}:
+            sem_opt = False
+        try:
+            return await asyncio.to_thread(
+                memory_service.run_search,
+                q,
+                limit=limit,
+                chunks=chunks,
+                semantic=sem_opt,
+                active_only=active_only,
+                category=category,
+                category_only=category_only,
+                folder=folder,
+            )
+        except Exception as exc:
+            return _memory_error_response(exc)
+
+    @app.get("/memory/api/note")
+    async def memory_api_note(path: str = Query("")):
+        try:
+            return await asyncio.to_thread(memory_service.get_note, path)
+        except Exception as exc:
+            return _memory_error_response(exc)
+
+    @app.get("/memory/api/worklogs")
+    async def memory_api_worklogs():
+        try:
+            return await asyncio.to_thread(memory_service.list_worklogs)
+        except Exception as exc:
+            return _memory_error_response(exc)
+
+    @app.get("/memory/api/audit")
+    async def memory_api_audit():
+        try:
+            return await asyncio.to_thread(memory_service.get_audit)
+        except Exception as exc:
+            return _memory_error_response(exc)
+
+    @app.get("/memory/api/mcp-config")
+    async def memory_api_mcp_config():
+        try:
+            return await asyncio.to_thread(memory_service.get_mcp_configs)
+        except Exception as exc:
+            return _memory_error_response(exc)
+
+    @app.post("/memory/api/sync")
+    @app.post("/memory/api/worklogs/demote")
+    @app.post("/memory/api/test-embed")
+    async def memory_api_readonly_blocked():
+        return JSONResponse(
+            {"ok": False, "error": "Read-only search mode"},
+            status_code=403,
+        )
 
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket):

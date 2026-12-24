@@ -45,6 +45,15 @@
             </span>
             <span>현황판</span>
           </button>
+          <button type="button" id="btn-nav-memory" class="topbar-tab" title="원고·메모 읽기 전용 검색">
+            <span class="memory-glyph" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="7"/>
+                <path d="m20 20-3.5-3.5"/>
+              </svg>
+            </span>
+            <span>메모리</span>
+          </button>
         </nav>
       </div>
 
@@ -347,6 +356,9 @@
     </div>
 
     <section id="cockpit-view" class="cockpit-view scroller" aria-label="현황판 쿼터 대시보드" hidden></section>
+    <section id="memory-view" class="memory-view" aria-label="원고·메모 읽기 전용 검색" hidden>
+      <iframe id="memory-iframe" class="memory-iframe" title="메모리 검색 (읽기 전용)"></iframe>
+    </section>
   </div>
 
   <!-- Native Modal 1: Add / Edit Agent -->
@@ -819,6 +831,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="/static/app.js?v=20261223-01"></script>
+  <script type="module" src="/static/app.js?v=20261224-01"></script>
 </body>
 </html>
