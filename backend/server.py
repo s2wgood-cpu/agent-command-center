@@ -18,7 +18,7 @@ from typing import Any
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .agy_runner import (
@@ -2080,9 +2080,12 @@ def create_app(
         idx = memory_service.resolve_asset("index.html")
         if idx is None:
             raise HTTPException(status_code=404, detail="Memory UI missing")
-        return FileResponse(
-            str(idx),
-            media_type="text/html; charset=utf-8",
+        html = idx.read_text(encoding="utf-8")
+        # Embedded in the hub iframe: make the upstream "← Dashboard" link
+        # navigate the top window instead of nesting the hub inside the iframe.
+        html = html.replace('id="parent-home-link"', 'id="parent-home-link" target="_top"', 1)
+        return HTMLResponse(
+            html,
             headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"},
         )
 

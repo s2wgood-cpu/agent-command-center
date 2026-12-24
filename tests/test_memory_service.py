@@ -45,6 +45,7 @@ def test_memory_readonly_routes(tmp_path: Path, monkeypatch) -> None:
         assert r_idx.status_code == 200
         assert "AI Memory Observatory" in r_idx.text
         assert r_idx.headers.get("x-content-type-options") == "nosniff"
+        assert 'id="parent-home-link" target="_top"' in r_idx.text
 
         r_asset = client.get("/memory/assets/app-api.js")
         assert r_asset.status_code == 200

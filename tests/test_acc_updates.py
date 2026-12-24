@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 import shutil
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -236,10 +237,12 @@ def test_frontend_ported_features_cache_version_and_mobile_guard():
     styles_css = (REPO_ROOT / "frontend" / "styles.css").read_text(encoding="utf-8")
     app_js = (REPO_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
 
-    # Cache bust consistency
-    assert "styles.css?v=20261214-03" in index_html
-    assert "app.js?v=20261214-03" in index_html
-    assert 'CACHE_NAME = "acc-shell-20261214-03"' in sw_js
+    # Cache bust consistency: styles.css, app.js and the SW cache share one version tag
+    css_ver = re.search(r"styles\.css\?v=(\d{8}-\d{2})", index_html)
+    js_ver = re.search(r"app\.js\?v=(\d{8}-\d{2})", index_html)
+    sw_ver = re.search(r'CACHE_NAME = "acc-shell-(\d{8}-\d{2})"', sw_js)
+    assert css_ver and js_ver and sw_ver
+    assert css_ver.group(1) == js_ver.group(1) == sw_ver.group(1)
 
     # Sketch modal, voice button, readability scale toggle
     for elem_id in (
