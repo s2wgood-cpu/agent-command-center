@@ -2692,8 +2692,10 @@ dialog::backdrop {
   .stage-meta {
     display: none;
   }
-  .composer-main textarea {
+  .composer-main textarea,
+  .split-composer-main textarea {
     min-height: 32px;
+    font-size: 16px;
   }
 }
 
@@ -2837,15 +2839,69 @@ dialog::backdrop {
 }
 
 body.is-kbd-open {
-  --topbar-height: 42px;
+  --topbar-height: 38px;
 }
 
 body.is-kbd-open .stage-head {
-  padding: 6px 12px;
+  padding: 4px 10px;
+  gap: 6px;
+}
+
+body.is-kbd-open .stage-head .avatar-chip {
+  width: 22px;
+  height: 22px;
+  font-size: 11px;
+  border-radius: 6px;
+}
+
+body.is-kbd-open .stage-identity h2 {
+  font-size: 13.5px;
+}
+
+body.is-kbd-open .stage-head .btn-sm {
+  padding: 3px 7px;
+  font-size: 11px;
+}
+
+body.is-kbd-open .chat-feed {
+  padding: 8px 12px 6px;
 }
 
 body.is-kbd-open .composer-wrap {
-  padding: 4px 10px 6px;
+  padding: 3px 8px 4px;
+}
+
+body.is-kbd-open .composer {
+  padding: 5px 8px 5px 10px;
+  gap: 4px;
+  border-radius: 14px;
+}
+
+body.is-kbd-open .composer-main textarea {
+  min-height: 24px;
+  max-height: min(84px, 22vh);
+  padding: 2px;
+  line-height: 1.38;
+}
+
+body.is-kbd-open .composer-main .sketch-trigger-btn {
+  width: 28px;
+  height: 28px;
+}
+
+body.is-kbd-open .composer-footer {
+  gap: 4px;
+}
+
+body.is-kbd-open .composer-model-foot {
+  min-height: 20px;
+  font-size: 11px;
+}
+
+body.is-kbd-open .composer-actions .icon-btn,
+body.is-kbd-open .send-circle-btn {
+  width: 28px;
+  height: 28px;
 }
 
 body.is-kbd-open .attachment-items {
